@@ -14,18 +14,24 @@ QWENOX_TU_API void qsa_flash_st(bool sparse, bool sharedv, bool split, int kvt,
   k_qsa_flash<S, SV, KV, SP><<<grid, 128, 0, st>>>(                                       \
       q, (const KV*)kc, (const KV*)vc, out, P, dh, hkv, hq, selected, first, pos, pacc,   \
       pml, base, ptab, dvb)
-#define QSAF_K(S, SV, SP)             \
-  do {                                \
-    if (kvt == 4)                     \
-      QSAF(S, SV, SP, KvNvfp4Block);  \
-    else if (kvt == 3)                \
-      QSAF(S, SV, SP, KvQ8Block);     \
-    else if (kvt == 2)                \
-      QSAF(S, SV, SP, __half);        \
-    else if (kvt == 1)                \
-      QSAF(S, SV, SP, uint16_t);      \
-    else                              \
-      QSAF(S, SV, SP, float);         \
+#define QSAF2(S, SV, SP, KVK, KVV)                                                        \
+  k_qsa_flash<S, SV, KVK, SP, QSA_DEC_NSPLIT, KVV><<<grid, 128, 0, st>>>(                 \
+      q, (const KVK*)kc, (const KVV*)vc, out, P, dh, hkv, hq, selected, first, pos, pacc, \
+      pml, base, ptab, dvb)
+#define QSAF_K(S, SV, SP)                       \
+  do {                                          \
+    if (kvt == 5)                               \
+      QSAF2(S, SV, SP, KvQ8Block, KvNvfp4Block);\
+    else if (kvt == 4)                          \
+      QSAF(S, SV, SP, KvNvfp4Block);            \
+    else if (kvt == 3)                          \
+      QSAF(S, SV, SP, KvQ8Block);               \
+    else if (kvt == 2)                          \
+      QSAF(S, SV, SP, __half);                  \
+    else if (kvt == 1)                          \
+      QSAF(S, SV, SP, uint16_t);                \
+    else                                        \
+      QSAF(S, SV, SP, float);                   \
   } while (0)
   if (!sparse) {
     QSAF_K(false, false, false);
@@ -81,16 +87,22 @@ QWENOX_TU_API void qsa_wmma_st(bool tv, bool paged, bool dense, int kvt, const f
   k_qsa_wmma<TV, PG, DN, KV><<<grid, 256, 0, st>>>(                                       \
       q, (const KV*)kc, (const KV*)vc, vct, out, P, dh, hkv, hq, selected, first, kbase,  \
       ptab, dvb, dvb_edge, qg_bf16, out_bf16)
-#define QSAW_K(TV, PG, DN)             \
-  do {                                 \
-    if (kvt == 4)                      \
-      QSAW(TV, PG, DN, KvNvfp4Block);  \
-    else if (kvt == 3)                 \
-      QSAW(TV, PG, DN, KvQ8Block);     \
-    else if (kvt == 2)                 \
-      QSAW(TV, PG, DN, __half);        \
-    else                               \
-      QSAW(TV, PG, DN, uint16_t);      \
+#define QSAW2(TV, PG, DN, KVK, KVV)                                                        \
+  k_qsa_wmma<TV, PG, DN, KVK, KVV><<<grid, 256, 0, st>>>(                                  \
+      q, (const KVK*)kc, (const KVV*)vc, vct, out, P, dh, hkv, hq, selected, first, kbase, \
+      ptab, dvb, dvb_edge, qg_bf16, out_bf16)
+#define QSAW_K(TV, PG, DN)                       \
+  do {                                           \
+    if (kvt == 5)                                \
+      QSAW2(TV, PG, DN, KvQ8Block, KvNvfp4Block);\
+    else if (kvt == 4)                           \
+      QSAW(TV, PG, DN, KvNvfp4Block);            \
+    else if (kvt == 3)                           \
+      QSAW(TV, PG, DN, KvQ8Block);               \
+    else if (kvt == 2)                           \
+      QSAW(TV, PG, DN, __half);                  \
+    else                                         \
+      QSAW(TV, PG, DN, uint16_t);                \
   } while (0)
 #define QSAW_D(TV, PG)   \
   do {                   \
@@ -273,16 +285,22 @@ QWENOX_TU_API void qsa_wmma_split_st(bool paged, int kvt, const float* q,
   k_qsa_wmma_split<false, PG, false, KV><<<grid, 256, 0, st>>>(                 \
       q, (const KV*)kc, (const KV*)vc, vct, pacc, pml, P, dh, hkv, hq, selected, \
       first, kbase, ptab, dvb)
-#define QSAS_K(PG)            \
-  do {                        \
-    if (kvt == 4)             \
-      QSAS(PG, KvNvfp4Block); \
-    else if (kvt == 3)        \
-      QSAS(PG, KvQ8Block);    \
-    else if (kvt == 2)        \
-      QSAS(PG, __half);       \
-    else                      \
-      QSAS(PG, uint16_t);     \
+#define QSAS2(PG, KVK, KVV)                                                    \
+  k_qsa_wmma_split<false, PG, false, KVK, KVV><<<grid, 256, 0, st>>>(          \
+      q, (const KVK*)kc, (const KVV*)vc, vct, pacc, pml, P, dh, hkv, hq, selected, \
+      first, kbase, ptab, dvb)
+#define QSAS_K(PG)                       \
+  do {                                   \
+    if (kvt == 5)                        \
+      QSAS2(PG, KvQ8Block, KvNvfp4Block);\
+    else if (kvt == 4)                   \
+      QSAS(PG, KvNvfp4Block);            \
+    else if (kvt == 3)                   \
+      QSAS(PG, KvQ8Block);               \
+    else if (kvt == 2)                   \
+      QSAS(PG, __half);                  \
+    else                                 \
+      QSAS(PG, uint16_t);                \
   } while (0)
   if (paged)
     QSAS_K(true);

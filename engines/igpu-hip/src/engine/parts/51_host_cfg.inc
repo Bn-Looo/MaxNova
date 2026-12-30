@@ -1773,6 +1773,7 @@ static uint64_t fingerprint(const GpuModel& m) {
   if (g_index_budget == 1024 && (m.qsa_union || m.q8_prefill_union))
     add(0x515341554e494f4eULL);
   if (m.qsa_kv_q8) add(0x4b56513847333201ULL);     // Q8 group32 schema v1
+  if (m.qsa_kv_q8v4) add(0x4b56513856343031ULL);   // Q8-K + NVFP4-V asymmetric schema v1
   if (m.qsa_kv_nvfp4) add(0x4b56465034473136ULL);  // NVFP4 E2M1 group16 FP16-scale schema v1
   // 控制向量（33_cvec.inc）：只在开启时混入，保留关闭状态的既有指纹；参数或向量
   // 文件变化后旧快照不会被恢复（残差受投影影响，KV/GDN 状态不可混用）。
@@ -3245,7 +3246,8 @@ static void publish_kvstat_locked(const GpuModel& m) {
   snap.slot_ctx = m.maxctx;
   snap.page_tokens = KV_PAGE;
   snap.cow_count = m.kv_cow_count;
-  snap.kv_type = m.qsa_kv_nvfp4 ? "nvfp4"
+  snap.kv_type = m.qsa_kv_q8v4  ? "q8v4"
+               : m.qsa_kv_nvfp4 ? "nvfp4"
                : m.qsa_kv_q8    ? "q8"
                : m.qsa_kv_fp16  ? "fp16"
                : m.qsa_kv_fp32  ? "fp32"
@@ -5135,12 +5137,12 @@ static std::string build_weights_json(const GpuModel& m, const kvsnap::Cfg& kvs)
   }
   // 8. KV cache precision & paging
   {
-    const char* kv_dt = m.qsa_kv_nvfp4 ? "NVFP4" : m.qsa_kv_q8 ? "Q8" : m.qsa_kv_fp16 ? "FP16" : m.qsa_kv_fp32 ? "FP32" : "BF16";
+    const char* kv_dt = m.qsa_kv_q8v4 ? "Q8V4" : m.qsa_kv_nvfp4 ? "NVFP4" : m.qsa_kv_q8 ? "Q8" : m.qsa_kv_fp16 ? "FP16" : m.qsa_kv_fp32 ? "FP32" : "BF16";
     const char* mtp_dt = m.mtp_kv_nvfp4 ? "NVFP4" : m.mtp_kv_q8 ? "Q8" : m.mtp_kv_fp16 ? "FP16" : m.mtp_kv_fp32 ? "FP32" : "BF16";
     std::string det = std::string(kv_dt) + (m.mtp_avail ? std::string(" (MTP ") + mtp_dt + ")" : "") +
                       (m.kv_paged ? " · paged" : " · linear");
     if (!kvs.dir.empty()) det += " · SSD cache";
-    accels.push_back({"kv_cache", m.qsa_kv_nvfp4 || m.qsa_kv_q8 || m.kv_paged, det});
+    accels.push_back({"kv_cache", m.qsa_kv_q8v4 || m.qsa_kv_nvfp4 || m.qsa_kv_q8 || m.kv_paged, det});
   }
   // 9. PLE async gather (io_uring / IOCP)
   if (off_vram_bytes > 0) {

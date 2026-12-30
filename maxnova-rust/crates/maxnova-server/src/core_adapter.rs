@@ -334,16 +334,23 @@ impl CoreBackend for EngineManagerBackend {
             .get("apply_reload")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        if apply_reload && self.mgr.is_running() {
+        let reloaded = if apply_reload {
             let mgr = self.mgr.clone();
             tokio::spawn(async move {
                 let _ = mgr.start_service(None, None).await;
             });
-        }
+            true
+        } else {
+            false
+        };
+        let prof_obj = saved.get("profile").cloned().unwrap_or_else(|| saved.clone());
+        let all = self.mgr.get_profiles_json();
         Ok(json!({
             "ok": true,
-            "saved": saved,
-            "profiles": self.mgr.get_profiles_json(),
+            "profile": prof_obj,
+            "profiles": all.get("profiles").cloned().unwrap_or_else(|| json!([])),
+            "active_profile_id": all.get("active_profile_id").cloned().unwrap_or_else(|| json!("")),
+            "reloaded": reloaded,
         }))
     }
 
@@ -353,7 +360,7 @@ impl CoreBackend for EngineManagerBackend {
             .or_else(|| body.get("profile_id"))
             .and_then(|v| v.as_str())
             .ok_or_else(|| BackendError::bad_request("missing profile id"))?;
-        let res = self
+        let mut res = self
             .mgr
             .activate_profile(id)
             .map_err(|e| BackendError::not_found(e.to_string()))?;
@@ -361,11 +368,17 @@ impl CoreBackend for EngineManagerBackend {
             .get("apply_reload")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        if apply_reload && self.mgr.is_running() {
+        let reloaded = if apply_reload && self.mgr.is_running() {
             let mgr = self.mgr.clone();
             tokio::spawn(async move {
                 let _ = mgr.start_service(None, None).await;
             });
+            true
+        } else {
+            false
+        };
+        if let Some(obj) = res.as_object_mut() {
+            obj.insert("reloaded".into(), json!(reloaded));
         }
         Ok(res)
     }

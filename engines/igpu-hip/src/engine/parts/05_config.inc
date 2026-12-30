@@ -39,7 +39,7 @@ struct Cfg {
 };
 static Cfg g_cfg;
 
-enum class KvType { F32, BF16, F16, Q8, NVFP4 };
+enum class KvType { F32, BF16, F16, Q8, NVFP4, Q8V4 };
 static KvType parse_kv_type_env(const char* env_name) {
   const char* e = getenv(env_name);
   if (!e || !*e) return KvType::BF16;
@@ -48,7 +48,9 @@ static KvType parse_kv_type_env(const char* env_name) {
   if (!strcmp(e, "fp32") || !strcmp(e, "f32")) return KvType::F32;
   if (!strcmp(e, "q8") || !strcmp(e, "q8_0")) return KvType::Q8;
   if (!strcmp(e, "nvfp4") || !strcmp(e, "fp4")) return KvType::NVFP4;
-  throw std::runtime_error(std::string(env_name) + " must be bf16, fp16, fp32, q8, or nvfp4");
+  if (!strcmp(e, "q8v4") || !strcmp(e, "q8_v4") || !strcmp(e, "q8-q4") || !strcmp(e, "q8-q4_1"))
+    return KvType::Q8V4;
+  throw std::runtime_error(std::string(env_name) + " must be bf16, fp16, fp32, q8, nvfp4, or q8v4");
 }
 static KvType kv_type_env() { return parse_kv_type_env("QWENOX_KV_TYPE"); }
 static KvType mtp_kv_type_env() { return parse_kv_type_env("QWENOX_MTP_KV_TYPE"); }
@@ -76,7 +78,7 @@ static constexpr size_t KV_NVFP4_ROW_BYTES = 32 * sizeof(KvNvfp4Block);
 // Shared by Q8 and NVFP4; keep this gate synchronized with the Windows arena estimate.
 static bool q8_prefill_expand_env() {
   const KvType t = kv_type_env();
-  return (t == KvType::Q8 || t == KvType::NVFP4) &&
+  return (t == KvType::Q8 || t == KvType::NVFP4 || t == KvType::Q8V4) &&
          !getenv("QWENOX_QSA_DENSE") && !getenv("QWENOX_QSA_LOOP") &&
          !getenv("QWENOX_QSA_GLOBAL_V");
 }

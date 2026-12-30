@@ -231,6 +231,7 @@ pub fn find_basalt_profile_path(repo_root: &Path) -> Option<PathBuf> {
         }
     }
     let cands = [
+        PathBuf::from(r"C:\AI-work\MaxTwinEngine\basalt-native-candidate\data\profiles\qwen4exp-40x256.prof"),
         repo_root.join("mte-hip-engine").join("profiles").join("qwen4exp-40x256.prof"),
         repo_root.join("profiles").join("qwen4exp-40x256.prof"),
         repo_root.join("data").join("profiles").join("qwen4exp-40x256.prof"),

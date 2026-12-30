@@ -623,6 +623,7 @@ bool (*kv_grow_fn)(GpuModel&, int need_pages) = nullptr;  // Wave 4: mount 32K K
   // and flips the 8192 oracle -> opt-in experiment, default stays FP32.
   bool qsa_kv_q8 = kv_type_env() == KvType::Q8;
   bool qsa_kv_nvfp4 = kv_type_env() == KvType::NVFP4;
+  bool qsa_kv_q8v4 = kv_type_env() == KvType::Q8V4;
   bool qsa_kv_fp16 = kv_type_env() == KvType::F16;
   bool qsa_kv_fp32 = kv_type_env() == KvType::F32;  // trunk KV type (QWENOX_KV_TYPE)
   bool mtp_kv_q8 = mtp_kv_type_env() == KvType::Q8;
@@ -639,7 +640,7 @@ bool (*kv_grow_fn)(GpuModel&, int need_pages) = nullptr;  // Wave 4: mount 32K K
   // The transposed V twin holds the cache's native 16-bit encoding: bf16
   // bits for KvType::BF16, fp16 bits for KvType::F16 (readers are the
   // KVT-templated k_qsa_wmma<true> / k_qsa_wmma_u).
-  bool qsa_wmma_btv = !qsa_kv_q8 && !qsa_kv_nvfp4 && qsa_wmma && !qsa_kv_fp32;
+  bool qsa_wmma_btv = !qsa_kv_q8 && !qsa_kv_nvfp4 && !qsa_kv_q8v4 && qsa_wmma && !qsa_kv_fp32;
   // QWENOX_QSA_WMMA6=1: dim-split 128-thread rewrite (k_qsa_wmma6); layered on
   // the transposed-V path since it reads B fragments from that cache.
   // k_qsa_wmma6 is bf16-typed; keep it off the FP16 cache.
@@ -1515,7 +1516,7 @@ bool (*kv_grow_fn)(GpuModel&, int need_pages) = nullptr;  // Wave 4: mount 32K K
       out.clear();
       const size_t n = chist.size();
       if (max_m < 1 || n < 4) return 0;
-      const int cap = std::min(max_m, 7);
+      const int cap = std::min(max_m, df2_wide_copy_on() ? 15 : 7);
       size_t best_pos = 0;
       bool found = false;
       bool used_copy = false;
@@ -1567,7 +1568,10 @@ bool (*kv_grow_fn)(GpuModel&, int need_pages) = nullptr;  // Wave 4: mount 32K K
       for (int m = 1; m <= L; ++m) {
         r_pow *= r;
         e_tok += r_pow;
-        const double v_cost = (double)sc.v_ms[m + 1] + (double)m * dv_ctx;
+        const double v_base = (m + 1 <= 8)
+            ? (double)sc.v_ms[m + 1]
+            : ((double)sc.v_ms[8] + (double)(m - 7) * std::max(0.25, (double)(sc.v_ms[8] - sc.v_ms[7])));
+        const double v_cost = v_base + (double)m * dv_ctx;
         const double surplus = e_tok * T_ref - v_cost - c_ov;
         if (surplus > best_surplus) {
           best_surplus = surplus;
@@ -1921,7 +1925,7 @@ bool (*kv_grow_fn)(GpuModel&, int need_pages) = nullptr;  // Wave 4: mount 32K K
       // k_qsa_wmma<*, true> (sparse prefill, with or without BTV) kernels.
       // The union / wmma6 / k_qsa_flash_bf16 sparse kernels are not paged.
       const bool bf16_ok = qsa_dense || (qsa_wmma && !qsa_wmma6);  // union: paged since aggr
-      const bool need_bf16_pg = (!qsa_kv_q8 && !qsa_kv_nvfp4 && !qsa_kv_fp16 && !qsa_kv_fp32) ||
+      const bool need_bf16_pg = (!qsa_kv_q8 && !qsa_kv_nvfp4 && !qsa_kv_q8v4 && !qsa_kv_fp16 && !qsa_kv_fp32) ||
                                 (kv_nl > nqsa && !mtp_kv_q8 && !mtp_kv_nvfp4 && !mtp_kv_fp16 && !mtp_kv_fp32);
       if (mode && need_bf16_pg && !bf16_ok) {
         fprintf(stderr, "[kvpage] QWENOX_KV_PAGED ignored: with BF16 KV, paging "
@@ -1948,7 +1952,7 @@ bool (*kv_grow_fn)(GpuModel&, int need_pages) = nullptr;  // Wave 4: mount 32K K
                 "on-demand alloc=%s, kv=%s\n",
                 kv_pool_pages, KV_PAGE,
                 mode == 2 ? "scrambled+fifo(self-test)" : "lowest-first",
-                qsa_kv_nvfp4 ? "nvfp4 (e2m1 g16, no BF16 twin)" : (qsa_kv_q8 ? "q8g32 (no BF16 twin)" : (qsa_kv_fp16 ? (qsa_wmma_btv ? "fp16+btv" : "fp16") : (qsa_kv_fp32 ? "fp32" : (qsa_wmma_btv ? "bf16+btv" : "bf16")))));
+                qsa_kv_q8v4 ? "q8v4 (K=q8g32 V=nvfp4, no BF16 twin)" : (qsa_kv_nvfp4 ? "nvfp4 (e2m1 g16, no BF16 twin)" : (qsa_kv_q8 ? "q8g32 (no BF16 twin)" : (qsa_kv_fp16 ? (qsa_wmma_btv ? "fp16+btv" : "fp16") : (qsa_kv_fp32 ? "fp32" : (qsa_wmma_btv ? "bf16+btv" : "bf16"))))));
         if (kv_pool_pages > kv_lpages)
           fprintf(stderr, "[kvpage] pool enlarged: %d pages = %.2fx one sequence "
                           "(QWENOX_KV_POOL_TOKENS)\n",
@@ -2010,6 +2014,18 @@ bool (*kv_grow_fn)(GpuModel&, int need_pages) = nullptr;  // Wave 4: mount 32K K
         DALLOC(&d_q8pk, rows * 512 * 2);
         DALLOC(&d_q8pvt, rows * 512 * 2);
         fprintf(stderr, "kv: Q8 prefill expand K+Vt scratch %.3f GiB, min=%d, union=%d\n",
+                2.0 * rows * 512 * 2 / (1ull << 30), q8_prefill_min, (int)q8_prefill_union);
+      }
+    } else if (qsa_kv_q8v4) {
+      DALLOC(&d_kcq, (size_t)nqsa * kv_layer_rows * KV_Q8_ROW_BYTES);
+      DALLOC(&d_vcn, (size_t)nqsa * kv_layer_rows * KV_NVFP4_ROW_BYTES);
+      fprintf(stderr, "kv: q8v4 (K=q8g32 544B + V=nvfp4 320B = 864 B/row, -20.6%% vs q8), trunk K+V %.3f GiB\n",
+              (double)nqsa * kv_layer_rows * (KV_Q8_ROW_BYTES + KV_NVFP4_ROW_BYTES) / (1ull << 30));
+      if (q8_prefill_expand) {
+        const size_t rows = ((size_t)maxctx + 3) & ~(size_t)3;
+        DALLOC(&d_q8pk, rows * 512 * 2);
+        DALLOC(&d_q8pvt, rows * 512 * 2);
+        fprintf(stderr, "kv: Q8V4 prefill expand K+Vt scratch %.3f GiB, min=%d, union=%d\n",
                 2.0 * rows * 512 * 2 / (1ull << 30), q8_prefill_min, (int)q8_prefill_union);
       }
     } else if (qsa_kv_nvfp4) {
@@ -3124,10 +3140,13 @@ bool (*kv_grow_fn)(GpuModel&, int need_pages) = nullptr;  // Wave 4: mount 32K K
     // Changing the shortlist changes draft probabilities and may change
     // verify batch sizes. Keep 2560 opt-in for reproducible deployments.
     const char* q2_env = getenv("QWENOX_DRAFT_Q2");
+    const bool is_gguf_q6k = (lm.dtype == ggd::kDtypeBase + ggd::kQ6K);
+    const bool q2_req = q2_env && strcmp(q2_env, "1") == 0;
     const bool q2_shape = (g_cfg.d == 2048 && (lm.dtype == 26 || lm.dtype == 27)) ||
-                          (g_cfg.d == 2560 && (lm.dtype == 16 || lm.dtype == 8) &&
-                           q2_env && strcmp(q2_env, "1") == 0);
-    const bool q2 = q2_shape && !df2.on && !env_zero("QWENOX_DRAFT_Q2") &&
+                          ((g_cfg.d == 2048 || g_cfg.d == 2560) &&
+                           (lm.dtype == 16 || lm.dtype == 8 || is_gguf_q6k) && q2_req);
+    const bool q2 = q2_shape && (!df2.on || (is_gguf_q6k && q2_req)) &&
+                    !env_zero("QWENOX_DRAFT_Q2") &&
                     n >= 2048 && n <= 262144 && (wview(lm).rows % 128) == 0 &&
                     !(lm.dtype == 8 && keep_draft_q8());
     if (lm.dtype != 16 || q2) {
@@ -3233,7 +3252,7 @@ bool (*kv_grow_fn)(GpuModel&, int need_pages) = nullptr;  // Wave 4: mount 32K K
     CK(hipMemcpy(d_dv_ids, h_dv_ids.data(), (size_t)n * 4, hipMemcpyHostToDevice));
     const char* tname = "gguf-native";
     int out_dtype = lm.dtype;
-    if (ggd_dtype(lm.dtype) || lm.dtype == 0 || lm.dtype == 24) {
+    if ((ggd_dtype(lm.dtype) || lm.dtype == 0 || lm.dtype == 24) && !q2) {
       const uint64_t rb =
           ggd_dtype(lm.dtype) ? ggd::row_bytes(lm.dtype - ggd::kDtypeBase, K)
           : lm.dtype == 24    ? ((13 * K / 16 + 15) & ~15ull)
@@ -3289,7 +3308,9 @@ bool (*kv_grow_fn)(GpuModel&, int need_pages) = nullptr;  // Wave 4: mount 32K K
         for (uint64_t r0 = 0; r0 < wlm.rows; r0 += chunk) {
           const uint64_t cr = std::min(chunk, wlm.rows - r0);
           const int nty = (int)(cr / 128);
-          if (lm.dtype == 8)
+          if (lm.dtype == ggd::kDtypeBase + ggd::kQ6K)
+            launch_k_q6k_draft_deq_f16(wlm.data + r0 * (K / 256) * 210, d_tmp, (int)cr, (int)K, g_str);
+          else if (lm.dtype == 8)
             launch_k_q8_draft_deq_f16((const int8_t*)wlm.data + r0 * K,
                 (const __half*)(wlm.data + wlm.rows * K) + r0 * (K / 32), d_tmp, (int)cr, g_str);
           else
@@ -3318,7 +3339,9 @@ bool (*kv_grow_fn)(GpuModel&, int need_pages) = nullptr;  // Wave 4: mount 32K K
         CK(hipGetLastError());
         fprintf(stderr,
                 "draft vocab: %d ids (%.1f%% of vocab), q2+top16-rescore(%s) table %.0f MiB\n",
-                n_dv, 100.0 * n / g_cfg.vocab, lm.dtype == 8 ? "q8g32" :
+                n_dv, 100.0 * n / g_cfg.vocab,
+                lm.dtype == ggd::kDtypeBase + ggd::kQ6K ? "gguf-q6k" :
+                lm.dtype == 8 ? "q8g32" :
                 lm.dtype == 16 ? "ht" : lm.dtype == 27 ? "ht4" : "ht4r",
                 (w_bytes + s_bytes) / 1048576.0);
         return;
@@ -3886,18 +3909,19 @@ bool (*kv_grow_fn)(GpuModel&, int need_pages) = nullptr;  // Wave 4: mount 32K K
     gemv(wview(ckpt.at(buf)), vp, y);
   }
 
-  template <typename KVT>
-  void qsa_attn(const KVT* kc, const KVT* vc, const int* ptab = nullptr,
+  template <typename KVT, typename VVT = KVT>
+  void qsa_attn(const KVT* kc, const VVT* vc, const int* ptab = nullptr,
                 const float* gs = nullptr) {
     // QWENOX_QSA_DEC_SHV=1（opt-in 实验）：SharedV 特化快 ~0.3ms/tok 但不逐位
     // （43.5K 自检 diff=70/6144，bisect 唯一分歧项；10K 下偶然一致）。
     static const bool dec_shv =
         getenv("QWENOX_QSA_DEC_SHV") && !env_zero("QWENOX_QSA_DEC_SHV");
     const int hq = g_cfg.qsa_hq, hkv = g_cfg.qsa_hkv, hqk = hq / hkv;
+    const int kid = qsa_kvt_id2<KVT, VVT>();
     if (dec_shv) {
-      qsa_flash_st(true, true, true, qsa_kvt_id<KVT>(), d_qs, kc, vc, d_attn, 1, 256, hkv, hq, qsa_dense ? nullptr : d_iselected, 0, d_pos, d_pacc, d_pml, 0, ptab, nullptr, QSA_DEC_NSPLIT, hkv, g_str);
+      qsa_flash_st(true, true, true, kid, d_qs, kc, vc, d_attn, 1, 256, hkv, hq, qsa_dense ? nullptr : d_iselected, 0, d_pos, d_pacc, d_pml, 0, ptab, nullptr, QSA_DEC_NSPLIT, hkv, g_str);
     } else {
-      qsa_flash_st(true, false, true, qsa_kvt_id<KVT>(), d_qs, kc, vc, d_attn, 1, 256, hkv, hq, qsa_dense ? nullptr : d_iselected, 0, d_pos, d_pacc, d_pml, 0, ptab, nullptr, QSA_DEC_NSPLIT, hkv, g_str);
+      qsa_flash_st(true, false, true, kid, d_qs, kc, vc, d_attn, 1, 256, hkv, hq, qsa_dense ? nullptr : d_iselected, 0, d_pos, d_pacc, d_pml, 0, ptab, nullptr, QSA_DEC_NSPLIT, hkv, g_str);
     }
     launch_k_qsa_flash_combine_v1(hqk, hkv, 1, 64, 0, d_pml, d_pacc, d_attn, hqk, 256, d_pos, gs, 0, 0, nullptr, g_str);
   }
@@ -3979,6 +4003,11 @@ bool (*kv_grow_fn)(GpuModel&, int need_pages) = nullptr;  // Wave 4: mount 32K K
         auto* vc = d_vcq + (size_t)qi * kv_layer_rows * 16;
         launch_k_qsa_prep_p1_v1(hq + 2, 1, 1, 256, 0, d_qg, qnw, d_qs, d_gs, d_kb, d_vb, knw, kc, vc, nullptr, kvpt(), d_pos, d_rdelta, g_cfg.norm_eps, g_str);
         qsa_attn(kc, vc, kvpt(), d_gs);
+      } else if (qsa_kv_q8v4) {
+        auto* kc = d_kcq + (size_t)qi * kv_layer_rows * 16;
+        auto* vc = d_vcn + (size_t)qi * kv_layer_rows * 32;
+        launch_k_qsa_prep_p1_v6(hq + 2, 1, 1, 256, 0, d_qg, qnw, d_qs, d_gs, d_kb, d_vb, knw, kc, vc, nullptr, kvpt(), d_pos, d_rdelta, g_cfg.norm_eps, g_str);
+        qsa_attn(kc, vc, kvpt(), d_gs);
       } else if (qsa_kv_nvfp4) {
         auto* kc = d_kcn + (size_t)qi * kv_layer_rows * 32;
         auto* vc = d_vcn + (size_t)qi * kv_layer_rows * 32;
@@ -4015,6 +4044,11 @@ bool (*kv_grow_fn)(GpuModel&, int need_pages) = nullptr;  // Wave 4: mount 32K K
       auto* kc = d_kcq + (size_t)qi * kv_layer_rows * 16;
       auto* vc = d_vcq + (size_t)qi * kv_layer_rows * 16;
       launch_k_store_kv_q8(4, 1, 1, 128, 0, d_kb, d_vb, kc, vc, 1, 0, kvpt(), d_pos, g_str);
+      qsa_attn(kc, vc, kvpt());
+    } else if (qsa_kv_q8v4) {
+      auto* kc = d_kcq + (size_t)qi * kv_layer_rows * 16;
+      auto* vc = d_vcn + (size_t)qi * kv_layer_rows * 32;
+      launch_k_store_kv_q8v4(4, 1, 1, 128, 0, d_kb, d_vb, kc, vc, 1, 0, kvpt(), d_pos, g_str);
       qsa_attn(kc, vc, kvpt());
     } else if (qsa_kv_nvfp4) {
       auto* kc = d_kcn + (size_t)qi * kv_layer_rows * 32;
@@ -7670,9 +7704,9 @@ bool (*kv_grow_fn)(GpuModel&, int need_pages) = nullptr;  // Wave 4: mount 32K K
   }
 
 
-  // Native Q8 / FP16 row-major attention; no persistent transposed V twin.
-  template <class KVT>
-  void qsa_flash_native(const KVT* kc, const KVT* vc, int P,
+  // Native Q8 / Q8V4 / NVFP4 / FP16 row-major attention; no persistent transposed V twin.
+  template <class KVT, class VVT = KVT>
+  void qsa_flash_native(const KVT* kc, const VVT* vc, int P,
                    int dense_P, int base = 0, const uint16_t* = nullptr,
                    const int* ptab = nullptr, const int* dvb = nullptr,
                    int row0 = 0, int = -1) {
@@ -7681,13 +7715,14 @@ bool (*kv_grow_fn)(GpuModel&, int need_pages) = nullptr;  // Wave 4: mount 32K K
     float* out = d_attnb + (size_t)row0 * qq;
     const int* sel = d_iselected + (size_t)row0 * g_index_budget;
     constexpr bool is_fp16 = std::is_same<KVT, __half>::value;
+    const int kid = qsa_kvt_id2<KVT, VVT>();
     if (dense_P > 0) {
       if (qsa_dense || (is_fp16 && !qsa_wmma)) {
-        qsa_flash_st(false, false, false, qsa_kvt_id<KVT>(), q, kc, vc, out, dense_P, 256, hkv, hq, nullptr, 0, nullptr, nullptr, nullptr, base, ptab, dvb, (dense_P + 15) / 16, hq, g_str);
+        qsa_flash_st(false, false, false, kid, q, kc, vc, out, dense_P, 256, hkv, hq, nullptr, 0, nullptr, nullptr, nullptr, base, ptab, dvb, (dense_P + 15) / 16, hq, g_str);
       } else if (ptab) {
-        qsa_wmma_st(false, true, true, qsa_kvt_id<KVT>(), q, kc, vc, nullptr, out, dense_P, 256, hkv, hq, nullptr, base, base, ptab, dvb, 0, dense_P, hkv, g_str);
+        qsa_wmma_st(false, true, true, kid, q, kc, vc, nullptr, out, dense_P, 256, hkv, hq, nullptr, base, base, ptab, dvb, 0, dense_P, hkv, g_str);
       } else {
-        qsa_wmma_st(false, false, true, qsa_kvt_id<KVT>(), q, kc, vc, nullptr, out, dense_P, 256, hkv, hq, nullptr, base, base, nullptr, dvb, 0, dense_P, hkv, g_str);
+        qsa_wmma_st(false, false, true, kid, q, kc, vc, nullptr, out, dense_P, 256, hkv, hq, nullptr, base, base, nullptr, dvb, 0, dense_P, hkv, g_str);
       }
     }
     const int first = std::max(base, g_index_first);
@@ -7697,18 +7732,18 @@ bool (*kv_grow_fn)(GpuModel&, int need_pages) = nullptr;  // Wave 4: mount 32K K
       static const bool vfy_split = !env_zero("QWENOX_QSA_VFY_SPLIT");
       if (vfy_split && n <= QSA_VFY_MAXN && !(is_fp16 && (qsa_global_v || !qsa_wmma))) {
         if (ptab)
-          qsa_wmma_split_st(true, qsa_kvt_id<KVT>(), q, kc, vc, nullptr, d_pacc, d_pml, P, 256, hkv, hq, sel, first, base, ptab, dvb, QSA_WMMA_NSPLIT, hkv, (unsigned)n, g_str);
+          qsa_wmma_split_st(true, kid, q, kc, vc, nullptr, d_pacc, d_pml, P, 256, hkv, hq, sel, first, base, ptab, dvb, QSA_WMMA_NSPLIT, hkv, (unsigned)n, g_str);
         else
-          qsa_wmma_split_st(false, qsa_kvt_id<KVT>(), q, kc, vc, nullptr, d_pacc, d_pml, P, 256, hkv, hq, sel, first, base, nullptr, dvb, QSA_WMMA_NSPLIT, hkv, (unsigned)n, g_str);
+          qsa_wmma_split_st(false, kid, q, kc, vc, nullptr, d_pacc, d_pml, P, 256, hkv, hq, sel, first, base, nullptr, dvb, QSA_WMMA_NSPLIT, hkv, (unsigned)n, g_str);
         launch_k_qsa_flash_combine_v2(hqk, hkv, (unsigned)n, 64, 0, d_pml, d_pacc, out, hqk, 256, nullptr, nullptr, first, base, dvb, g_str);
       } else if (is_fp16 && qsa_global_v)
-        qsa_flash_st(true, false, false, qsa_kvt_id<KVT>(), q, kc, vc, out, P, 256, hkv, hq, sel, first, nullptr, nullptr, nullptr, base, ptab, dvb, n, hkv, g_str);
+        qsa_flash_st(true, false, false, kid, q, kc, vc, out, P, 256, hkv, hq, sel, first, nullptr, nullptr, nullptr, base, ptab, dvb, n, hkv, g_str);
       else if (is_fp16 && !qsa_wmma)
-        qsa_flash_st(true, true, false, qsa_kvt_id<KVT>(), q, kc, vc, out, P, 256, hkv, hq, sel, first, nullptr, nullptr, nullptr, base, ptab, dvb, n, hkv, g_str);
+        qsa_flash_st(true, true, false, kid, q, kc, vc, out, P, 256, hkv, hq, sel, first, nullptr, nullptr, nullptr, base, ptab, dvb, n, hkv, g_str);
       else if (ptab)
-        qsa_wmma_st(false, true, false, qsa_kvt_id<KVT>(), q, kc, vc, nullptr, out, P, 256, hkv, hq, sel, first, base, ptab, dvb, 0, n, hkv, g_str);
+        qsa_wmma_st(false, true, false, kid, q, kc, vc, nullptr, out, P, 256, hkv, hq, sel, first, base, ptab, dvb, 0, n, hkv, g_str);
       else
-        qsa_wmma_st(false, false, false, qsa_kvt_id<KVT>(), q, kc, vc, nullptr, out, P, 256, hkv, hq, sel, first, base, nullptr, dvb, 0, n, hkv, g_str);
+        qsa_wmma_st(false, false, false, kid, q, kc, vc, nullptr, out, P, 256, hkv, hq, sel, first, base, nullptr, dvb, 0, n, hkv, g_str);
     }
   }
 
@@ -7739,6 +7774,14 @@ bool (*kv_grow_fn)(GpuModel&, int need_pages) = nullptr;  // Wave 4: mount 32K K
                    int row0 = 0, int spec = -1,
                    const uint16_t* = nullptr, uint16_t* = nullptr) {
     qsa_flash_native(kc, vc, P, dense_P, base, vt, pt, db, row0, spec);
+    return false;
+  }
+  bool qsa_flash_b(const KvQ8Block* kc, const KvNvfp4Block* vc, int P, int dense_P,
+                   int base = 0, const uint16_t* vt = nullptr,
+                   const int* pt = nullptr, const int* db = nullptr,
+                   int row0 = 0, int spec = -1,
+                   const uint16_t* = nullptr, uint16_t* = nullptr) {
+    qsa_flash_native<KvQ8Block, KvNvfp4Block>(kc, vc, P, dense_P, base, vt, pt, db, row0, spec);
     return false;
   }
 
@@ -8142,6 +8185,9 @@ bool (*kv_grow_fn)(GpuModel&, int need_pages) = nullptr;  // Wave 4: mount 32K K
         if (qsa_kv_q8) {
           fn(d_kcq + row0 * 16, (size_t)KV_PAGE * KV_Q8_ROW_BYTES, 'k');
           fn(d_vcq + row0 * 16, (size_t)KV_PAGE * KV_Q8_ROW_BYTES, 'v');
+        } else if (qsa_kv_q8v4) {
+          fn(d_kcq + row0 * 16, (size_t)KV_PAGE * KV_Q8_ROW_BYTES, 'k');
+          fn(d_vcn + row0 * 32, (size_t)KV_PAGE * KV_NVFP4_ROW_BYTES, 'v');
         } else if (qsa_kv_nvfp4) {
           fn(d_kcn + row0 * 32, (size_t)KV_PAGE * KV_NVFP4_ROW_BYTES, 'k');
           fn(d_vcn + row0 * 32, (size_t)KV_PAGE * KV_NVFP4_ROW_BYTES, 'v');
@@ -8682,7 +8728,8 @@ bool (*kv_grow_fn)(GpuModel&, int need_pages) = nullptr;  // Wave 4: mount 32K K
     static const bool off = env_zero("QWENOX_VSEG_ATTN_BATCH");
     if (off || nseg < 2 || qsa_loop || qsa_kv_fp16 || qsa_kv_fp32 || qsa_dense || !kv_paged)
       return false;
-    const bool native_q = (qsa_kv_nvfp4 && d_kcn && d_vcn) || (qsa_kv_q8 && d_kcq && d_vcq);
+    const bool native_q = (qsa_kv_nvfp4 && d_kcn && d_vcn) || (qsa_kv_q8 && d_kcq && d_vcq) ||
+                          (qsa_kv_q8v4 && d_kcq && d_vcn);
     if (!native_q && (!qsa_wmma || !qsa_wmma_btv || qsa_wmma6 || qsa_global_v || !vct_layer(qi)))
       return false;
     for (int s = 0; s < nseg; s++)
@@ -8718,7 +8765,14 @@ bool (*kv_grow_fn)(GpuModel&, int need_pages) = nullptr;  // Wave 4: mount 32K K
     }
     KP_SUB("qsa:flash");
     const int hq = g_cfg.qsa_hq, hkv = g_cfg.qsa_hkv, qq = g_cfg.qsa_q();
-    if (qsa_kv_nvfp4) {
+    if (qsa_kv_q8v4) {
+      const KvQ8Block* kc = d_kcq + qsa_off / 32;
+      const KvNvfp4Block* vc = d_vcn + qsa_off / 16;
+      if (nd)
+        launch_k_qsa_wmma_vseg_q8v4_v1((unsigned)nd, hkv, 1, 256, 0, d_qsb, kc, vc, d_attnb, 256, hkv, hq, dn, g_str);
+      if (ns)
+        launch_k_qsa_wmma_vseg_q8v4_v2((unsigned)ns, hkv, 1, 256, 0, d_qsb, kc, vc, d_attnb, 256, hkv, hq, sp, g_str);
+    } else if (qsa_kv_nvfp4) {
       const KvNvfp4Block* kc = d_kcn + qsa_off / 16;
       const KvNvfp4Block* vc = d_vcn + qsa_off / 16;
       if (nd)
@@ -8755,7 +8809,8 @@ bool (*kv_grow_fn)(GpuModel&, int need_pages) = nullptr;  // Wave 4: mount 32K K
     static const bool on = !env_zero("QWENOX_VSEG_QSA_PREP");
     if (!on || nseg < 2 || R > 64 || qsa_loop || qsa_dense || index_f32 || !kv_paged)
       return false;
-    if (!(qsa_kv_nvfp4 && d_kcn && d_vcn) && !(qsa_kv_q8 && d_kcq && d_vcq))
+    if (!(qsa_kv_nvfp4 && d_kcn && d_vcn) && !(qsa_kv_q8 && d_kcq && d_vcq) &&
+        !(qsa_kv_q8v4 && d_kcq && d_vcn))
       return false;
     QsaVSegs kvsg{};
     IdxVSegs isg{};
@@ -8883,7 +8938,10 @@ bool (*kv_grow_fn)(GpuModel&, int need_pages) = nullptr;  // Wave 4: mount 32K K
                            d_ropecs, g_str);
     launch_k_qsa_kprep_v1(2, R, 1, 256, 0, d_kbb, knw, d_kbb, nullptr, g_cfg.norm_eps, 0, d_ropecs,
                           nullptr, g_str);
-    if (qsa_kv_nvfp4)
+    if (qsa_kv_q8v4)
+      launch_k_store_kv_q8v4_vseg(R * 4, 1, 1, 128, 0, d_kbb, d_vbb, d_kcq + qsa_off / 32,
+                                  d_vcn + qsa_off / 16, R, kvsg, g_str);
+    else if (qsa_kv_nvfp4)
       launch_k_store_kv_nvfp4_vseg(R * 4, 1, 1, 128, 0, d_kbb, d_vbb, d_kcn + qsa_off / 16,
                                    d_vcn + qsa_off / 16, R, kvsg, g_str);
     else
@@ -9171,6 +9229,29 @@ bool (*kv_grow_fn)(GpuModel&, int need_pages) = nullptr;  // Wave 4: mount 32K K
           qsa_flash_b(kc, vc, P, dense_P, base, nullptr, ptabc, dvb, r0, sovr);
         KP_SUB_END();
         if (defer_attn) return;
+      } else if (qsa_kv_q8v4) {
+        auto* kc = d_kcq + qsa_off / 32;
+        auto* vc = d_vcn + qsa_off / 16;
+        launch_k_qsa_kprep_v1(2, P, 1, 256, 0, kbb, knw, kbb, nullptr, g_cfg.norm_eps, base, ropecs, nullptr, g_str);
+        launch_k_store_kv_q8v4(P * 4, 1, 1, 128, 0, kbb, vbb, kc, vc, P, base, ptabc, dvb, g_str);
+        KP_SUB_END();
+        const bool expand = q8_prefill_expand && P >= q8_prefill_min &&
+                            !vseg && !dvb && !defer_attn && !state_only &&
+                            !slot_spec_snap(bs) && !slot_ngram_verify_active(bs);
+        if (expand) {
+          KP_SUB("qsa:expand");
+          const int n = base + P;
+          launch_k_q8v4_prefill_expand(((n + 3) / 4 * 16 + 3) / 4, 1, 1, 128, 0, kc, vc, d_q8pk, d_q8pvt, n, ptabc, g_str);
+          KP_SUB_END();
+        }
+        KP_SUB("qsa:flash");
+        if (expand)
+          gate_fused_done = qsa_flash_b<uint16_t>(d_q8pk, nullptr, P, dense_P, base,
+                               d_q8pvt, nullptr, nullptr, r0, sovr, true, fg_qg, fg_out);
+        else if (!defer_attn)
+          qsa_flash_b(kc, vc, P, dense_P, base, nullptr, ptabc, dvb, r0, sovr);
+        KP_SUB_END();
+        if (defer_attn) return;
       } else if (qsa_kv_nvfp4) {
         auto* kc = d_kcn + qsa_off / 16;
         auto* vc = d_vcn + qsa_off / 16;
@@ -9342,6 +9423,11 @@ bool (*kv_grow_fn)(GpuModel&, int need_pages) = nullptr;  // Wave 4: mount 32K K
           auto* vc = d_vcq + qsa_off / 32;
           launch_k_store_kv_q8(4, 1, 1, 128, 0, kb, vb, kc, vc, 1, 0, ptabc, pabs, g_str);
           launch_k_qsa_step_v1(hq, 1, 1, 256, 0, qs, kc, vc, att, pabs, 256, 2, hq, qsa_dense ? nullptr : iselb + (size_t)t * g_index_budget, false, ptabc, g_str);
+        } else if (qsa_kv_q8v4) {
+          auto* kc = d_kcq + qsa_off / 32;
+          auto* vc = d_vcn + qsa_off / 16;
+          launch_k_store_kv_q8v4(4, 1, 1, 128, 0, kb, vb, kc, vc, 1, 0, ptabc, pabs, g_str);
+          launch_k_qsa_step_v6(hq, 1, 1, 256, 0, qs, kc, vc, att, pabs, 256, 2, hq, qsa_dense ? nullptr : iselb + (size_t)t * g_index_budget, false, ptabc, g_str);
         } else if (qsa_kv_nvfp4) {
           auto* kc = d_kcn + qsa_off / 16;
           auto* vc = d_vcn + qsa_off / 16;
@@ -12913,22 +12999,25 @@ bool (*kv_grow_fn)(GpuModel&, int need_pages) = nullptr;  // Wave 4: mount 32K K
   // d_q2_out_ids, exact argmax global token id into d_q2_amx, and top-1 prob into d_q2_conf.
   void draft_q2_logits(const float* x_in, float* dst_logits, int n) {
     const int K = g_cfg.d;
-    const bool q8 = q2_lm.dtype == 8;
-    if (q8)
+    const bool is_q6k = (q2_lm.dtype == ggd::kDtypeBase + ggd::kQ6K);
+    const bool q8 = (q2_lm.dtype == 8);
+    if (q8 || is_q6k)
       launch_f32_to_f16_v4(x_in, d_q2_xh, (size_t)n * K / 4, g_str);
     else
       v2_rot(x_in, K, d_q2_xh, K, q2_lm.suh, nullptr, K, n, true);
     launch_k_draft_q2_gemv(d_q2_words, d_q2_scales, d_q2_xh, d_dv_ids, n, K, n_dv,
                            d_q2_cval, d_q2_cblk, g_str);
     launch_k_draft_q2_select_top16(d_q2_cval, d_q2_cblk, q2_ncand, n, d_q2_chosen, g_str);
-    if (q8)
+    if (is_q6k)
+      launch_k_draft_q2_rescore_q6k(q2_lm.data, x_in, d_q2_chosen, K, n, d_q2_part, g_str);
+    else if (q8)
       launch_k_draft_q2_rescore_q8((const int8_t*)q2_lm.data,
           (const __half*)(q2_lm.data + q2_lm.rows * K), x_in, d_q2_chosen, n, d_q2_part, g_str);
     else
       launch_k_draft_q2_rescore_ht(q2_lm.data, d_q2_xh, d_q2_chosen, K, n, d_q2_part,
                                    q2_hmode, g_str);
-    launch_k_draft_q2_rescore_out(d_q2_part, d_q2_chosen, q8 ? nullptr : q2_lm.svh, n, dst_logits,
-                                  d_q2_out_ids, d_q2_amx, d_q2_conf, g_str);
+    launch_k_draft_q2_rescore_out(d_q2_part, d_q2_chosen, (q8 || is_q6k) ? nullptr : q2_lm.svh,
+                                  n, dst_logits, d_q2_out_ids, d_q2_amx, d_q2_conf, g_str);
   }
 
   // MTP draft body (capturable into per-slot mg_exec_[0/1] / mg_samp_exec_[0/1]:

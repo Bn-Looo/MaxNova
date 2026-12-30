@@ -959,7 +959,7 @@ impl EngineManager {
         let conc = st.active_profile().max_concurrency as usize;
         save_user_store(&self.inner.config_path, &st)?;
         self.inner.scheduler.set_max_concurrency(conc);
-        Ok(json!({ "ok": true, "active_profile_id": id }))
+        Ok(json!({ "ok": true, "active_profile_id": id, "profiles": st.profiles }))
     }
 
     pub fn delete_profile(&self, id: &str) -> anyhow::Result<Value> {
@@ -972,7 +972,7 @@ impl EngineManager {
             st.active_profile_id = st.profiles[0].id.clone();
         }
         save_user_store(&self.inner.config_path, &st)?;
-        Ok(json!({ "ok": true, "active_profile_id": st.active_profile_id }))
+        Ok(json!({ "ok": true, "active_profile_id": st.active_profile_id, "profiles": st.profiles }))
     }
 
     pub fn update_preferences(&self, patch: &Value) -> anyhow::Result<Value> {

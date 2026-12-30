@@ -809,7 +809,7 @@
     const running = state.status?.running_ctx;
     $("pfCtxHint").textContent = (native ? "模型上限 " + fmtCtx(native) : "模型上限待核对") +
       " · 可配置 " + fmtCtx(limit) + (running ? " · 当前运行 " + fmtCtx(running) : "") +
-      (curVal >= 524288 ? " · 超长窗口需额外内存，完整长文质量待验收" : "");
+      (curVal >= 524288 ? " · 1M 上下文需 64G+ 统一内存（本机 128G 已实测 1M 三针 3/3）" : "");
     box.innerHTML = list.map((c) => `
       <button type="button" class="pill-opt ${Number(curVal) === c.val ? "active" : ""}" data-pctx="${c.val}">${c.label}</button>
     `).join("");

@@ -20,7 +20,8 @@ static constexpr int kDf2Window = 2048;  // attention sliding window
 static constexpr int kDf2ConvK = 2;
 static constexpr int kDf2ConvG = 16;
 static constexpr int kDf2TapRows = 2048;  // tap ring == window
-static constexpr int kDf2VerifyRows = 9;  // gamma + 1 <= 9
+static constexpr int kDf2MaxWide = 15;    // S3: wide lookup copy depth 7->11->15 (P<=16)
+static constexpr int kDf2VerifyRows = 16; // gamma + 1 <= 16 (supports wide copy & kVGMaxP=16)
 static constexpr int kDf2InjRows = 48;    // injection rows per pass (q8 WMMA P<=48)
 static constexpr int kDf2TopkRow = 2 * kDf2TopK + 1;  // [16 v][16 id][lse]
 

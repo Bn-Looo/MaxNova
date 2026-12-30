@@ -111,7 +111,11 @@ static bool vseg_multi() {
   static const bool v = eff_parallel() > 1;
   return v;
 }
-static int vsnap_rows_cfg() { return vseg_multi() ? 48 : 9; }
+static bool df2_wide_copy_on() {
+  const char* e = getenv("QWENOX_DF2_WIDE_COPY");
+  return e && e[0] == '1';
+}
+static int vsnap_rows_cfg() { return vseg_multi() ? 48 : (df2_wide_copy_on() ? 16 : 9); }
 
 // hgn q4cp 路由专家 prefill 走 LUT 解码 WMMA kernel（27_kernels_moe_lut.inc）。
 // 默认开；QWENOX_MOE_Q4W=0 回退 tiled k_moe_w4 路径（走 dequant/gather 缓冲）。
@@ -173,7 +177,7 @@ static inline bool is_ple_offarena(const Tensor& t) {
 // GGUF routed experts that load_arena will copy into the arena (Windows),
 // and the hgn expert bytes they replace (defined after gguf_experts_open).
 [[maybe_unused]] static size_t gguf_experts_arena_bytes(const Checkpoint& ck, size_t* hgn_replaced);
-static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
+static size_t devarena_estimate(const Checkpoint& ck, int maxctx, bool vision_enabled = true) {
   size_t total = 0;
   auto add = [&](size_t b) { total += (b + 255) & ~(size_t)255; };
   // 权重：Windows 下专家也进 arena（无 hipHostRegister 直读；PLE 表/配置留盘）
@@ -192,12 +196,13 @@ static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
   const bool qsa_dense = getenv("QWENOX_QSA_DENSE") != nullptr;
   const bool kv_q8 = kv_type_env() == KvType::Q8;
   const bool kv_nvfp4 = kv_type_env() == KvType::NVFP4;
+  const bool kv_q8v4 = kv_type_env() == KvType::Q8V4;
   const bool kv_fp16 = kv_type_env() == KvType::F16;
   const bool kv_fp32 = kv_type_env() == KvType::F32;
   const KvType mtp_kvt = mtp_kv_type_env();
   const bool mtp_kv_bf16 = mtp_kvt == KvType::BF16;
   const bool index_f32 = getenv("QWENOX_INDEX_BF16") == nullptr;
-  const bool btv = !kv_q8 && !kv_nvfp4 && !kv_fp32;
+  const bool btv = !kv_q8 && !kv_nvfp4 && !kv_q8v4 && !kv_fp32;
   const bool fused = getenv("QWENOX_PREFILL_UNFUSED") == nullptr;
   const char* cut_off = getenv("QWENOX_CUT_INPASS");
   const bool cut_inpass = !(cut_off && cut_off[0] == '0' && cut_off[1] == 0) &&
@@ -316,10 +321,11 @@ static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
     add((size_t)std::min(mc, (size_t)INDEX_BATCH) * 4 * ib * 4);  // d_iscores
     add(bc * INDEX_BUDGET * 4);             // d_iselected
   }
-  if (kv_q8 || kv_nvfp4) {
-    const size_t row_b = kv_nvfp4 ? KV_NVFP4_ROW_BYTES : KV_Q8_ROW_BYTES;
-    add(nqsa * kv_rows * row_b);  // trunk K, including per-group scales
-    add(nqsa * kv_rows * row_b);  // trunk V; no full-size BF16 twin
+  if (kv_q8 || kv_nvfp4 || kv_q8v4) {
+    const size_t k_row_b = kv_nvfp4 ? KV_NVFP4_ROW_BYTES : KV_Q8_ROW_BYTES;
+    const size_t v_row_b = (kv_nvfp4 || kv_q8v4) ? KV_NVFP4_ROW_BYTES : KV_Q8_ROW_BYTES;
+    add(nqsa * kv_rows * k_row_b);  // trunk K, including per-group scales
+    add(nqsa * kv_rows * v_row_b);  // trunk V; no full-size BF16 twin
     if (q8_prefill_expand_env()) {
       const size_t rows = (mc + 3) & ~(size_t)3;
       add(rows * 512 * 2);  // one layer's BF16 K
@@ -462,7 +468,11 @@ static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
                           5 * ((size_t)6144 * 2560 + (size_t)2560 * 4096 +
                                (size_t)15360 * 2560 + (size_t)2560 * 7680 +
                                2 * (size_t)640 * 2560);
-    add(welems * 2);  // BF16 weights
+    const char* wq4e = getenv("QWENOX_DF2_WQ4");
+    const char* wq8e = getenv("QWENOX_DF2_WQ8");
+    const bool df2_q4 = wq4e && !(wq4e[0] == '0' && wq4e[1] == 0);
+    const bool df2_q8 = wq8e && !(wq8e[0] == '0' && wq8e[1] == 0);
+    add(df2_q4 ? (welems * 9 / 16) : (df2_q8 ? welems : welems * 2));  // q4cp (~165 MiB) / q8g32 (~277 MiB) / BF16 (~521 MiB)
     add((size_t)256 * 2560 * 2);                           // selector_hidden
     add((size_t)2048 * 5 * 2560 * 4);                      // d_tap
     add((size_t)9 * 5 * 2560 * 4);                         // d_vtap
@@ -471,14 +481,14 @@ static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
     add((size_t)8 * (5 * 2560 + 6144 + 4096 + 640 + 3 * 7680 + 256 + 33) * 4);
     add((size_t)8 * 17 * 32 * 130 * 4);                    // attention partials
   }
-  add((size_t)1536 << 20);  // vision tower 权重（dup_dev 进 arena）约 1.5 GiB
+  if (vision_enabled) add((size_t)1536 << 20);  // vision tower 权重（dup_dev 进 arena）约 1.5 GiB
   return total;
 }
 
 // Windows：在 load_arena 之前一次性 hipMalloc 整个 arena（大额单次才进 VRAM）。
-static void devarena_init(const Checkpoint& ck, int maxctx) {
+static void devarena_init(const Checkpoint& ck, int maxctx, bool vision_enabled = true) {
 #ifdef _WIN32
-  size_t need = devarena_estimate(ck, maxctx);
+  size_t need = devarena_estimate(ck, maxctx, vision_enabled);
   // slack：estimate 的兜底余量，同时兼任 ViT 工作区预留——首张图片到来时
   // VisionTower::ensure 从 arena 一次性预留 kVisionMaxPatches 规模的工作区
   // （约 1.02 GiB，31_vision.inc），不再走 arena 外 hipMalloc，64 GiB 显存
@@ -486,7 +496,7 @@ static void devarena_init(const Checkpoint& ck, int maxctx) {
   // estimate 实测偏高 ~0.7 GiB，默认 2 GiB 足够覆盖估算误差 + ViT 预留；
   // service.conf ARENA_SLACK_GB 可调（调小到 1 以下时视觉可能回退 hipMalloc
   // 并恢复旧的 free 卡准入行为）。
-  double slack_gb = 2.0, cap_gb = 95.0;  // bigalloc 实测 95 GiB 成功 / 96 失败
+  double slack_gb = vision_enabled ? 2.0 : 1.0, cap_gb = 95.0;  // bigalloc 实测 95 GiB 成功 / 96 失败
   if (const char* e = getenv("QWENOX_ARENA_SLACK_GB")) slack_gb = atof(e);
   if (const char* e = getenv("QWENOX_ARENA_CAP_GB")) cap_gb = atof(e);
   size_t target = need + (size_t)(slack_gb * 1073741824.0);
@@ -498,28 +508,57 @@ static void devarena_init(const Checkpoint& ck, int maxctx) {
             need / 1073741824.0, slack_gb, cap_gb);
     target = cap;
   }
-  fprintf(stderr, "devarena: requesting %.2f GiB (estimate %.2f + slack %.2f GiB)\n",
-          target / 1073741824.0, need / 1073741824.0, slack_gb);
+  size_t hip_free = 0, hip_total = 0;
+  if (hipMemGetInfo(&hip_free, &hip_total) == hipSuccess && hip_free > ((size_t)4 << 30)) {
+    const size_t safe_free = hip_free - ((size_t)512 << 20);
+    if (target > safe_free) {
+      fprintf(stderr,
+              "devarena: clamping %.2f -> %.2f GiB to fit available GPU memory (%.2f GiB free / %.2f GiB total)\n",
+              target / 1073741824.0, safe_free / 1073741824.0,
+              hip_free / 1073741824.0, hip_total / 1073741824.0);
+      target = safe_free;
+    }
+  }
+  fprintf(stderr, "devarena: requesting %.2f GiB (estimate %.2f + slack %.2f GiB, vision=%d)\n",
+          target / 1073741824.0, need / 1073741824.0, slack_gb, int(vision_enabled));
   hipError_t aerr = hipMalloc(&g_devarena, target);
   if (aerr != hipSuccess) {
-    fprintf(stderr,
-            "devarena: hipMalloc(%.2f GiB) failed: %s\n"
-            "  this is the process's first large allocation and must land entirely\n"
-            "  in VRAM as one block. Check:\n"
-            "  1) BIOS VRAM carve-out (256K config needs ~95 GiB; assign 96 GiB),\n"
-            "     or shrink MAX_CONTEXT / QWENOX_ARENA_CAP_GB to fit a smaller carve-out\n"
-            "  2) no other process holding VRAM (single engine; close browsers/games)\n"
-            "  3) TheRock DLLs from build/ sit next to the exe — stale HIP SDK DLLs\n"
-            "     in System32 cap one allocation at 41 GiB and fail here\n",
-            target / 1073741824.0, hipGetErrorString(aerr));
+    // 64GB / fragmented VGM progressive step-down before giving up on arena
+    const double ratios[] = {0.875, 0.75, 0.625, 0.50, 0.375, 0.25};
+    const size_t min_arena = (size_t)2 << 30;
+    for (double r : ratios) {
+      size_t shrunk = (size_t)((double)target * r) & ~((size_t)64 * 1024 * 1024 - 1);
+      if (shrunk < min_arena) shrunk = min_arena;
+      if (shrunk >= target) continue;
+      (void)hipGetLastError();
+      aerr = hipMalloc(&g_devarena, shrunk);
+      if (aerr == hipSuccess) {
+        fprintf(stderr,
+                "devarena: step-down %.2f -> %.2f GiB succeeded (overflow falls back to hipMalloc)\n",
+                target / 1073741824.0, shrunk / 1073741824.0);
+        target = shrunk;
+        break;
+      }
+      if (shrunk == min_arena) break;
+    }
   }
-  CK(aerr);
+  if (aerr != hipSuccess) {
+    (void)hipGetLastError();
+    g_devarena = nullptr;
+    g_devarena_sz = 0;
+    fprintf(stderr,
+            "devarena: single-block hipMalloc(%.2f GiB) unavailable (%s); "
+            "falling back to per-tensor hipMalloc (64GB safe path)\n",
+            target / 1073741824.0, hipGetErrorString(aerr));
+    return;
+  }
   g_devarena_sz = target;
   fprintf(stderr, "devarena: %.2f GiB reserved (estimate %.2f GiB)\n",
           target / 1073741824.0, need / 1073741824.0);
 #else
   (void)ck;
   (void)maxctx;
+  (void)vision_enabled;
 #endif
 }
 

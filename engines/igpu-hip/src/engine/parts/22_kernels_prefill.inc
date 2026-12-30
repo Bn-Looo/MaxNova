@@ -390,6 +390,38 @@ __global__ void k_nvfp4_prefill_expand(const KvNvfp4Block* __restrict__ kc,
   *(uint2*)(vt + ((size_t)block * 512 + g32 * 32 + lane) * 4) = packed;
 }
 
+// S4: Expand one Q8V4 layer (K=KvQ8Block, V=KvNvfp4Block) into logical BF16 K + transposed BF16 V.
+__global__ void k_q8v4_prefill_expand(const KvQ8Block* __restrict__ kc,
+                                      const KvNvfp4Block* __restrict__ vc,
+                                      uint16_t* __restrict__ kb,
+                                      uint16_t* __restrict__ vt, int N,
+                                      const int* __restrict__ ptab = nullptr) {
+  const int wave = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+  const int lane = threadIdx.x & 31, sub = lane >> 4, l16 = lane & 15;
+  const int block = wave / 16, g32 = wave % 16, vgroup = g32 * 2 + sub;
+  if (block >= (N + 3) / 4) return;
+  uint16_t v[4];
+#pragma unroll
+  for (int s = 0; s < 4; s++) {
+    const int row = block * 4 + s;
+    uint16_t k = 0;
+    v[s] = 0;
+    if (row < N) {
+      const int phys = kv_row(ptab, row);
+      const size_t srck = (size_t)phys * 16 + g32;
+      const size_t srcv = (size_t)phys * 32 + vgroup;
+      k = f2bf(__half2float(kc[srck].scale) * (float)kc[srck].q[lane]);
+      const uint8_t vbyte = vc[srcv].q[l16 >> 1];
+      const uint8_t vnib = (l16 & 1) ? (vbyte >> 4) : (vbyte & 0xFu);
+      v[s] = f2bf(e2m1_decode(vnib, 0.5f * __half2float(vc[srcv].scale)));
+    }
+    kb[(size_t)row * 512 + g32 * 32 + lane] = k;
+  }
+  const uint2 packed = {(uint32_t)v[0] | ((uint32_t)v[1] << 16),
+                        (uint32_t)v[2] | ((uint32_t)v[3] << 16)};
+  *(uint2*)(vt + ((size_t)block * 512 + g32 * 32 + lane) * 4) = packed;
+}
+
 // P3-B: device-base + page-table variants for graph capture. Logical rows
 // [*dvb, *dvb+P) are mapped through kv_row (identity when ptab == null), so a
 // single launch replaces the host kv_runs loop; element math is the same
@@ -1232,9 +1264,9 @@ static int mrope_slot_row(int i) {
 #define QSA_VFY_MAXN 16    // max sparse rows for verify split-KV
 #endif
 template <bool Sparse = false, bool SharedV = false, typename KVT = float,
-          bool Split = false, int NSplit = QSA_DEC_NSPLIT>
+          bool Split = false, int NSplit = QSA_DEC_NSPLIT, typename VVT = KVT>
 __global__ void k_qsa_flash(const float* __restrict__ q, const KVT* __restrict__ kc,
-                            const KVT* __restrict__ vc, float* __restrict__ out, int P,
+                            const VVT* __restrict__ vc, float* __restrict__ out, int P,
                             int dh, int hkv, int hq, const int* selected = nullptr,
                             int first = 0, const int* pos = nullptr,
                             float* pacc = nullptr, float* pml = nullptr,
@@ -1808,10 +1840,10 @@ __device__ __forceinline__ void tr16x16_bf16(unsigned a[8]) {
 // launcher uses grid = (dense_P, 2), first = kbase = base, selected = nullptr.
 // Body of k_qsa_wmma for grid cell (bx, kvh); k_qsa_wmma_vseg (batched
 // multi-segment verify) runs the same body per segment row window.
-template <bool TransposedV, bool Paged, bool Dense, class KVT>
+template <bool TransposedV, bool Paged, bool Dense, class KVT, class VVT = KVT>
 __device__ __forceinline__ void qsa_wmma_body(
     const int bx, const int kvh_, const float* __restrict__ q,
-    const KVT* __restrict__ kc, const KVT* __restrict__ vc,
+    const KVT* __restrict__ kc, const VVT* __restrict__ vc,
     const uint16_t* __restrict__ vct, float* __restrict__ out, int P, int dh,
     int hkv, int hq, const int* __restrict__ selected, int first, int kbase,
     const int* __restrict__ ptab, const int* __restrict__ dvb, int dvb_edge,
@@ -2159,10 +2191,10 @@ __device__ __forceinline__ void qsa_wmma_body(
     }
 }
 template <bool TransposedV = false, bool Paged = false, bool Dense = false,
-          class KVT = uint16_t>
+          class KVT = uint16_t, class VVT = KVT>
 __global__ void __launch_bounds__(256)
     k_qsa_wmma(const float* __restrict__ q, const KVT* __restrict__ kc,
-               const KVT* __restrict__ vc, const uint16_t* __restrict__ vct,
+               const VVT* __restrict__ vc, const uint16_t* __restrict__ vct,
                float* __restrict__ out, int P,
                int dh, int hkv, int hq, const int* __restrict__ selected,
                int first, int kbase = 0, const int* __restrict__ ptab = nullptr,
@@ -2176,10 +2208,10 @@ __global__ void __launch_bounds__(256)
 }
 #define QSA_WMMA_NSPLIT 8
 template <bool TransposedV = false, bool Paged = false, bool Dense = false,
-          class KVT = uint16_t>
+          class KVT = uint16_t, class VVT = KVT>
 __global__ void __launch_bounds__(256)
     k_qsa_wmma_split(const float* __restrict__ q, const KVT* __restrict__ kc,
-                     const KVT* __restrict__ vc, const uint16_t* __restrict__ vct,
+                     const VVT* __restrict__ vc, const uint16_t* __restrict__ vct,
                      float* __restrict__ pacc, float* __restrict__ pml, int P,
                      int dh, int hkv, int hq, const int* __restrict__ selected,
                      int first, int kbase = 0, const int* __restrict__ ptab = nullptr,
@@ -2206,10 +2238,10 @@ struct QsaVSegs {
   signed char rowbx[64];
 };
 #endif  // QWENOX_ENGINE_KERNELS_H
-template <bool TransposedV, bool Paged, bool Dense, class KVT = uint16_t>
+template <bool TransposedV, bool Paged, bool Dense, class KVT = uint16_t, class VVT = KVT>
 __global__ void __launch_bounds__(256)
     k_qsa_wmma_vseg(const float* __restrict__ q, const KVT* __restrict__ kc,
-                    const KVT* __restrict__ vc, const uint16_t* __restrict__ vct,
+                    const VVT* __restrict__ vc, const uint16_t* __restrict__ vct,
                     float* __restrict__ out, int dh, int hkv, int hq, QsaVSegs sg) {
   const QsaVSeg& g = sg.s[sg.rowseg[blockIdx.x]];
   const size_t ro = (size_t)g.r0 * hq * dh;
@@ -4784,6 +4816,10 @@ QWENOX_TU_API void launch_k_nvfp4_prefill_expand(int gx, int gy, int gz, int nb,
                                hipStream_t st_) {
   k_nvfp4_prefill_expand<<<dim3(gx, gy, gz), nb, lds, st_>>>(kc, vc, kb, vt, N, ptab);
 }
+QWENOX_TU_API void launch_k_q8v4_prefill_expand(int gx, int gy, int gz, int nb, int lds, const KvQ8Block* kc, const KvNvfp4Block* vc, uint16_t* kb, uint16_t* vt, int N, const int* ptab,
+                               hipStream_t st_) {
+  k_q8v4_prefill_expand<<<dim3(gx, gy, gz), nb, lds, st_>>>(kc, vc, kb, vt, N, ptab);
+}
 QWENOX_TU_API void launch_k_qsa_flash_combine_v1(int gx, int gy, int gz, int nb, int lds, const float* pml, const float* pacc, float* out, int qpg, int dh, const int* d_pos, const float* gs, int first, int kbase, const int* dvb,
                                hipStream_t st_) {
   k_qsa_flash_combine<QSA_DEC_NSPLIT><<<dim3(gx, gy, gz), nb, lds, st_>>>(pml, pacc, out, qpg, dh, d_pos, gs, first, kbase, dvb);
@@ -4830,6 +4866,14 @@ QWENOX_TU_API void launch_k_qsa_wmma_vseg_q8_v1(int gx, int gy, int gz, int nb, 
 QWENOX_TU_API void launch_k_qsa_wmma_vseg_q8_v2(int gx, int gy, int gz, int nb, int lds, const float* q, const KvQ8Block* kc, const KvQ8Block* vc, float* out, int dh, int hkv, int hq, QsaVSegs sg,
                                hipStream_t st_) {
   k_qsa_wmma_vseg<false, true, false, KvQ8Block><<<dim3(gx, gy, gz), nb, lds, st_>>>(q, kc, vc, nullptr, out, dh, hkv, hq, sg);
+}
+QWENOX_TU_API void launch_k_qsa_wmma_vseg_q8v4_v1(int gx, int gy, int gz, int nb, int lds, const float* q, const KvQ8Block* kc, const KvNvfp4Block* vc, float* out, int dh, int hkv, int hq, QsaVSegs sg,
+                               hipStream_t st_) {
+  k_qsa_wmma_vseg<false, true, true, KvQ8Block, KvNvfp4Block><<<dim3(gx, gy, gz), nb, lds, st_>>>(q, kc, vc, nullptr, out, dh, hkv, hq, sg);
+}
+QWENOX_TU_API void launch_k_qsa_wmma_vseg_q8v4_v2(int gx, int gy, int gz, int nb, int lds, const float* q, const KvQ8Block* kc, const KvNvfp4Block* vc, float* out, int dh, int hkv, int hq, QsaVSegs sg,
+                               hipStream_t st_) {
+  k_qsa_wmma_vseg<false, true, false, KvQ8Block, KvNvfp4Block><<<dim3(gx, gy, gz), nb, lds, st_>>>(q, kc, vc, nullptr, out, dh, hkv, hq, sg);
 }
 QWENOX_TU_API void launch_k_rmsnorm_zc_grouped_bf16(int gx, int gy, int gz, int nb, int lds, const uint16_t* x, const float* w, uint16_t* out, int gsize, float eps, int ngroups, float* sc,
                                hipStream_t st_) {

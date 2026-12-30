@@ -329,8 +329,78 @@ static float df2_h2f(uint16_t h) {
   return f;
 }
 
-// Draft weight storage: always BF16 (dtype 0); lossy requantization is disabled.
-enum Df2WQ { kDf2WBF16 = 0, kDf2WQ8 = 1 };
+// Draft weight storage: BF16 (0), q8g32 (1), or S1 q4cp NF4 hybrid (2).
+enum Df2WQ { kDf2WBF16 = 0, kDf2WQ8 = 1, kDf2WQ4 = 2 };
+
+// Helper: pack float rows into engine-native q4cp (dtype=5, 16-pt NF4 codebook,
+// group=32 FP16 scales, scale_stride 16B-aligned). Used by S1 (QWENOX_DF2_WQ4=1)
+// to halve DFlash2 5-layer body bandwidth while target model keeps 100% lossless verify.
+static WView df2_pack_q4cp_from_rows(
+    uint64_t rows, uint64_t cols,
+    const std::function<void(uint64_t r, float* dst)>& load_row, size_t* bytes) {
+  static const float kNf4Cb[16] = {
+      -1.0f,        -0.69619280f, -0.52507305f, -0.39491749f,
+      -0.28444138f, -0.18477343f, -0.09105004f,  0.0f,
+       0.07958030f,  0.16093020f,  0.24611230f,  0.33791524f,
+       0.44070983f,  0.56261700f,  0.72295684f,  1.0f};
+  const uint64_t ng = cols / 32;
+  const uint64_t scale_stride = ((ng * 2) + 15) & ~15ull;
+  const size_t code_bytes = (size_t)(rows * (cols / 2));
+  const size_t scale_bytes = (size_t)(rows * scale_stride);
+  std::vector<uint8_t> codes(code_bytes, 0);
+  std::vector<uint8_t> scales(scale_bytes, 0);
+  auto work = [&](uint64_t r0, uint64_t r1) {
+    std::vector<float> f(cols);
+    for (uint64_t r = r0; r < r1; r++) {
+      load_row(r, f.data());
+      uint8_t* crow = codes.data() + (size_t)(r * (cols / 2));
+      uint16_t* srow = (uint16_t*)(scales.data() + (size_t)(r * scale_stride));
+      for (uint64_t gi = 0; gi < ng; gi++) {
+        float amax = 0.f;
+        for (int i = 0; i < 32; i++) amax = std::max(amax, std::fabs(f[gi * 32 + i]));
+        const uint16_t sh = df2_f2h(amax);
+        const float scq = df2_h2f(sh);
+        const float inv = scq > 0.f ? 1.f / scq : 0.f;
+        srow[gi] = sh;
+        for (int i = 0; i < 32; i++) {
+          const float v = f[gi * 32 + i] * inv;
+          int lo = 0, hi = 15;
+          while (lo < hi) {
+            int mid = (lo + hi) >> 1;
+            if (kNf4Cb[mid] < v) lo = mid + 1;
+            else hi = mid;
+          }
+          int best = lo;
+          if (lo > 0 && std::fabs(v - kNf4Cb[lo - 1]) < std::fabs(v - kNf4Cb[lo]))
+            best = lo - 1;
+          uint8_t& byte = crow[(gi * 32 + i) >> 1];
+          if (i & 1) byte |= (uint8_t)(best << 4);
+          else byte = (uint8_t)best;
+        }
+      }
+    }
+  };
+  const unsigned nt = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+  std::vector<std::thread> th;
+  for (unsigned i = 0; i < nt; i++)
+    th.emplace_back(work, rows * i / nt, rows * (i + 1) / nt);
+  for (std::thread& t : th) t.join();
+
+  const size_t total = 64 + code_bytes + scale_bytes;
+  uint8_t* d = nullptr;
+  DALLOC(&d, total);
+  CK(hipMemcpy(d, kNf4Cb, 64, hipMemcpyHostToDevice));
+  CK(hipMemcpy(d + 64, codes.data(), code_bytes, hipMemcpyHostToDevice));
+  CK(hipMemcpy(d + 64 + code_bytes, scales.data(), scale_bytes, hipMemcpyHostToDevice));
+  WView w{};
+  w.dtype = 5;  // q4cp
+  w.data = d;
+  w.rows = rows;
+  w.cols = cols;
+  w.scale_stride = scale_stride;
+  *bytes += total;
+  return w;
+}
 
 // Row-concatenates GGUF matrices (ne[0] = cols, contiguous) and uploads them
 // as q8g32 (dtype 8: int8 [rows][cols] then f16 scales [rows][cols/32], Q8_0
@@ -373,6 +443,15 @@ static WView df2_upload(const std::vector<std::string>& names, int wq,
       w.data = d;
       *bytes += h.size() * 2;
       return w;
+    }
+    if (wq == kDf2WQ4 && (cols % 32) == 0) {
+      return df2_pack_q4cp_from_rows(
+          rows, cols,
+          [&](uint64_t r, float* dst) {
+            const uint16_t* s = rowp[r];
+            for (uint64_t c = 0; c < cols; c++) dst[c] = hgn::bf16_to_f32(s[c]);
+          },
+          bytes);
     }
     const uint64_t nq = rows * cols;
     std::vector<uint8_t> h(nq + rows * ng * 2);
@@ -443,6 +522,16 @@ static WView df2_upload(const std::vector<std::string>& names, int wq,
     w.data = d;
     *bytes += h.size() * 2;
     return w;
+  }
+
+  if (wq == kDf2WQ4 && (cols % 32) == 0) {
+    return df2_pack_q4cp_from_rows(
+        rows, cols,
+        [&](uint64_t r, float* dst) {
+          const Src& sr = src[r];
+          gguf::dequant_row(sr.t->type, sr.t->data + sr.row * sr.t->row_bytes(), dst, cols);
+        },
+        bytes);
   }
 
   const uint64_t nq = rows * cols;
@@ -1210,6 +1299,83 @@ QWENOX_TU_API void launch_df2_topk_merge(const float* part, float* out, int npos
                                          hipStream_t st) {
   k_df2_topk_merge<<<npos, kDf2TopkChunks, 0, st>>>(part, out);
 }
+
+// ---- S2: GPU 2-bit lm_head screen + exact GGUF Q6_K Top-16 block-128 rescore ----
+__global__ __launch_bounds__(256) void k_q6k_draft_deq_f16(
+    const uint8_t* __restrict__ codes, __half* __restrict__ out, int cr, int K) {
+  const int wave = (int)((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
+  const int lane = threadIdx.x & 31;
+  const int nb = K >> 8;
+  const int nunits = nb * 8;
+  const int row = wave / nunits;
+  if (row >= cr) return;
+  const int u = wave - row * nunits;
+  const int sb = u >> 3;
+  const int ib = u & 7;
+  const uint8_t* b = codes + ((size_t)row * nb + sb) * 210;
+  const unsigned short dh = (unsigned short)((uint32_t)b[208] | ((uint32_t)b[209] << 8));
+  const float d = __half2float(__ushort_as_half(dh));
+  const int h = ib >> 2, qq = ib & 3;
+  const uint8_t* ql = b + 64 * h + 32 * (qq & 1);
+  const uint8_t* qh = b + 128 + 32 * h;
+  const int8_t* sc = (const int8_t*)(b + 192 + 8 * h) + 2 * qq;
+  const float ds = d * (float)(lane < 16 ? sc[0] : sc[1]);
+  const uint32_t nib = (qq >> 1) ? (ql[lane] >> 4) : (ql[lane] & 0xFu);
+  const int q = (int)(nib | (((qh[lane] >> (2 * qq)) & 3u) << 4)) - 32;
+  out[(size_t)row * K + sb * 256 + ib * 32 + lane] = __float2half_rn(ds * (float)q);
+}
+
+__global__ __launch_bounds__(256) void k_draft_q2_rescore_q6k(
+    const uint8_t* __restrict__ codes, const float* __restrict__ x,
+    const int* __restrict__ chosen, int K, float* __restrict__ partial) {
+  const int r = (int)blockIdx.z;
+  const int slot = (int)blockIdx.y;
+  const int row = (int)blockIdx.x * 8 + ((int)threadIdx.x >> 5);
+  const int blk = chosen[r * 16 + slot];
+  if (blk < 0) return;
+  const int lane = threadIdx.x & 31;
+  const int gid = blk * 128 + row;
+  const int nb = K >> 8;
+  const uint8_t* rptr = codes + (size_t)gid * (size_t)nb * 210;
+  const float* xr = x + (size_t)r * K;
+  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+  for (int sb = 0; sb < nb; sb++) {
+    const uint8_t* b = rptr + (size_t)sb * 210;
+    const unsigned short dh = (unsigned short)((uint32_t)b[208] | ((uint32_t)b[209] << 8));
+    const float d = __half2float(__ushort_as_half(dh));
+    const float* xsb = xr + sb * 256;
+#pragma unroll
+    for (int ib = 0; ib < 8; ib++) {
+      const int h = ib >> 2, qq = ib & 3;
+      const uint8_t* ql = b + 64 * h + 32 * (qq & 1);
+      const uint8_t* qh = b + 128 + 32 * h;
+      const int8_t* sc = (const int8_t*)(b + 192 + 8 * h) + 2 * qq;
+      const float ds = d * (float)(lane < 16 ? sc[0] : sc[1]);
+      const uint32_t nib = (qq >> 1) ? (ql[lane] >> 4) : (ql[lane] & 0xFu);
+      const int q = (int)(nib | (((qh[lane] >> (2 * qq)) & 3u) << 4)) - 32;
+      acc[ib & 3] = fmaf(ds * (float)q, xsb[ib * 32 + lane], acc[ib & 3]);
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < 4; j++) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc[j] += __shfl_xor(acc[j], off, 32);
+    if (!lane) partial[(((size_t)r * 16 + slot) * 4 + j) * 128 + row] = acc[j];
+  }
+}
+
+QWENOX_TU_API void launch_k_q6k_draft_deq_f16(const uint8_t* codes, __half* out, int cr, int K,
+                                              hipStream_t st_) {
+  const size_t nwaves = (size_t)cr * (size_t)(K >> 8) * 8;
+  const unsigned gx = (unsigned)((nwaves + 7) / 8);
+  k_q6k_draft_deq_f16<<<gx, 256, 0, st_>>>(codes, out, cr, K);
+}
+
+QWENOX_TU_API void launch_k_draft_q2_rescore_q6k(const uint8_t* codes, const float* x,
+                                                 const int* chosen, int K, int n,
+                                                 float* partial, hipStream_t st_) {
+  k_draft_q2_rescore_q6k<<<dim3(16, 16, (unsigned)n), 256, 0, st_>>>(codes, x, chosen, K, partial);
+}
 // ---- Wave 3: devpos kernels for HIP Graph capture + GPU selector walk -----
 __global__ void k_df2_qk_norm_rope_devpos(float* __restrict__ q, float* __restrict__ k,
                                           const float* __restrict__ qw,
@@ -1684,13 +1850,19 @@ bool GpuModel::df2_init() {
   const int H = df2.H, NH = df2.NH, NKV = df2.NKV, FF = df2.FF;
   const int feat = df2.feat(), qkv = df2.qkv(), groups = df2.groups();
 
-  // Opt-in q8g32 (dtype 8) storage for Q8_0 sidecars cuts draft weight
-  // bandwidth/VRAM by ~2x (verified native gemv_multi_q4cp_le8/q8g32_wmma).
+  // Opt-in q8g32 (dtype 8) or S1 hybrid q4cp body (QWENOX_DF2_WQ4=1):
+  // Context projections (fc, kv_all) & tiny conv_proj stay q8g32; 5-layer
+  // body projections (qkv, o, gu, down) pack to 4-bit q4cp (halving body DRAM).
+  static const bool df2_wq4 = [] {
+    const char* e = getenv("QWENOX_DF2_WQ4");
+    return e && e[0] == '1';
+  }();
   static const bool df2_wq8 = [] {
     const char* e = getenv("QWENOX_DF2_WQ8");
     return e && e[0] == '1';
   }();
-  const int q8 = df2_wq8 ? (int)kDf2WQ8 : (int)kDf2WBF16;
+  const int q8 = (df2_wq8 || df2_wq4) ? (int)kDf2WQ8 : (int)kDf2WBF16;
+  const int qbody = df2_wq4 ? (int)kDf2WQ4 : q8;
   size_t wbytes = 0;
   df2.fc = df2_upload({"fc.weight"}, q8, &wbytes);
   std::vector<std::string> kvn;
@@ -1712,10 +1884,10 @@ bool GpuModel::df2_init() {
     auto nm = [&](const char* n) { return "blk." + std::to_string(l) + "." + n; };
     Df2LayerW& w = df2.lw[l];
     w.qkv = df2_upload({nm("attn_q.weight"), nm("attn_k.weight"), nm("attn_v.weight")},
-                       q8, &wbytes);
-    w.o = df2_upload({nm("attn_output.weight")}, q8, &wbytes);
-    w.gu = df2_upload({nm("ffn_gate.weight"), nm("ffn_up.weight")}, q8, &wbytes);
-    w.down = df2_upload({nm("ffn_down.weight")}, q8, &wbytes);
+                       qbody, &wbytes);
+    w.o = df2_upload({nm("attn_output.weight")}, qbody, &wbytes);
+    w.gu = df2_upload({nm("ffn_gate.weight"), nm("ffn_up.weight")}, qbody, &wbytes);
+    w.down = df2_upload({nm("ffn_down.weight")}, qbody, &wbytes);
     w.attn_conv_proj = df2_upload({nm("attn_conv_proj.weight")}, q8, &wbytes);
     w.ffn_conv_proj = df2_upload({nm("ffn_conv_proj.weight")}, q8, &wbytes);
     if (w.qkv.rows != (uint64_t)qkv || w.qkv.cols != (uint64_t)H ||
@@ -2057,11 +2229,12 @@ void GpuModel::df2_propose(int anchor, int g, int* drafts, bool select) {
   WView et = wview(ckpt.at("embed_tokens.weight"));
   static const bool df2_dv_on = !env_zero("QWENOX_DF2_DV");
   const bool use_dv = df2_dv_on && !df2.lm_bf16_on && n_dv > 0;
+  const bool use_q2_lm = use_dv && q2_dv_on && npos <= 8;
   const WView lm = df2.lm_bf16_on ? df2.lm_bf16
                    : use_dv       ? w_dv
                    : dlm_on       ? w_dlm
                                   : wview(ckpt.at("lm_head.weight"));
-  const int lm_v = use_dv ? n_dv : g_cfg.vocab;
+  const int lm_v = use_q2_lm ? 2048 : (use_dv ? n_dv : g_cfg.vocab);
 
   const int base = pos;
   const int nkeys = [&] {
@@ -2160,7 +2333,10 @@ void GpuModel::df2_propose(int anchor, int g, int* drafts, bool select) {
       pt0 = t;
     }
     gemm(df2.sel_hidden, df2.d_out + H, df2.d_selh, npos, H);
-    gemm(lm, df2.d_out + H, d_logits_b, npos, H);
+    if (use_q2_lm)
+      draft_q2_logits(df2.d_out + H, d_logits_b, npos);
+    else
+      gemm(lm, df2.d_out + H, d_logits_b, npos, H);
     launch_df2_topk_part(d_logits_b, lm_v, df2.d_topk_part, npos, g_str);
     launch_df2_topk_merge(df2.d_topk_part, df2.d_topk, npos, g_str);
   };
@@ -2172,7 +2348,8 @@ void GpuModel::df2_propose(int anchor, int g, int* drafts, bool select) {
     CK(hipMemcpyAsync(df2.d_meta, df2.h_meta_pinned, 3 * sizeof(int32_t),
                       hipMemcpyHostToDevice, g_str));
     static int df2_graph_warm_key = 0;
-    if (df2.graph_emb_tag != et.data || df2.graph_lm_tag != lm.data ||
+    const uint8_t* lm_tag = use_q2_lm ? (const uint8_t*)d_q2_words : lm.data;
+    if (df2.graph_emb_tag != et.data || df2.graph_lm_tag != lm_tag ||
         df2.graph_stream_tag != g_str || df2.graph_B_tag != B ||
         df2.graph_npos_tag != npos) {
       if (df2.draft_graph_exec) {
@@ -2182,7 +2359,7 @@ void GpuModel::df2_propose(int anchor, int g, int* drafts, bool select) {
       df2.draft_graph_tried = false;
       df2_graph_warm_key = 0;
       df2.graph_emb_tag = et.data;
-      df2.graph_lm_tag = lm.data;
+      df2.graph_lm_tag = lm_tag;
       df2.graph_stream_tag = g_str;
       df2.graph_B_tag = B;
       df2.graph_npos_tag = npos;
@@ -2255,7 +2432,14 @@ void GpuModel::df2_propose(int anchor, int g, int* drafts, bool select) {
   CK(hipStreamSynchronize(g_str));
   if (h_topk_pin) memcpy(df2.h_topk, h_topk_pin, topk_bytes);
   if (h_selh_pin) memcpy(df2.h_selh, h_selh_pin, selh_bytes);
-  if (use_dv) {
+  if (use_q2_lm) {
+    for (int j = 0; j < npos; j++) {
+      int* ids = (int*)(df2.h_topk + (size_t)j * kDf2TopkRow) + kDf2TopK;
+      const int* q2_ids = p_q2_out_ids + (size_t)j * 2048;
+      for (int k = 0; k < kDf2TopK; k++)
+        if (ids[k] >= 0 && ids[k] < 2048) ids[k] = q2_ids[ids[k]];
+    }
+  } else if (use_dv) {
     for (int j = 0; j < npos; j++) {
       int* ids = (int*)(df2.h_topk + (size_t)j * kDf2TopkRow) + kDf2TopK;
       for (int k = 0; k < kDf2TopK; k++)
@@ -2409,10 +2593,15 @@ std::vector<int> GpuModel::df2_spec_loop(
     const char* e = getenv("QWENOX_DF2_HYB_FORCE");
     return e ? atoi(e) : -1;
   }();
-  std::vector<int> drafts(kDf2Block), v(kDf2Block + 1);
-  int depth_hits[kDf2Block] = {0}, depth_tot[kDf2Block] = {0};
+  std::vector<int> drafts(kDf2MaxWide + 1), v(kDf2MaxWide + 2);
+  int depth_hits[kDf2MaxWide + 1] = {0}, depth_tot[kDf2MaxWide + 1] = {0};
   int mdepth_hits[kDf2Block] = {0}, mdepth_tot[kDf2Block] = {0};
-  int glen_hist[kDf2Block + 1] = {0};
+  int glen_hist[kDf2MaxWide + 2] = {0};
+  int wide_depth = kDf2Block - 1;  // S3: adaptive 7 -> 11 -> 15
+  int wide_backoff = 0;
+  const int max_wide_g = df2_wide_copy_on()
+      ? std::min(kDf2MaxWide, std::max(kDf2Block - 1, (int)kVSnapRows - 1))
+      : (kDf2Block - 1);
   int rounds = 0, rollbacks = 0;
   double t_draft = 0, t_verify = 0, t_roll = 0;
   auto now = [] { return std::chrono::steady_clock::now(); };
@@ -2493,41 +2682,28 @@ std::vector<int> GpuModel::df2_spec_loop(
     yield_point();
     const int q = pos - 1;  // trunk processed through q
     const int gp = std::max(1, std::min(gamma, gen - (int)out.size()));
-    // QWENOX_DF2_LOOKUP=1: high-confidence zero-draft-cost Prompt Lookup fast path.
+    // S3: Cost-gated Prompt Lookup Decoding via PldCostCtl (copy_pos cursor + EWMA gate + 7->11->15 wide copy).
     static const bool df2_lk_on = [] {
       const char* e = getenv("QWENOX_DF2_LOOKUP");
       return e && e[0] == '1';
     }();
-    static int df2_lk_cd = 0;
     bool df2_lk_hit = false;
     int df2_lk_g = 0;
-    if (df2_lk_on && df2_lk_cd == 0 && (int)chist.size() >= 16 && gp >= 2) {
-      const int n_h = (int)chist.size();
-      const int want = std::min({gp, gen - (int)out.size(), kDf2Block - 1});
-      const int max_scan = std::min(n_h - 8, 8192);
-      const int best_min = 8;
-      int best_pos = -1, best_mlen = 0;
-      for (int off = n_h - 9; off >= n_h - 1 - max_scan && off >= 7; --off) {
-        if (chist[off] != cur) continue;
-        int m = 1;
-        while (m < 16 && off - m >= 0 && n_h - 1 - m >= 0 &&
-               chist[off - m] == chist[n_h - 1 - m])
-          ++m;
-        if (m >= best_min && m > best_mlen && off + 1 < n_h - m) {
-          best_mlen = m;
-          best_pos = off;
-          if (m >= 12) break;
+    if ((df2_lk_on || df2_wide_copy_on()) && (int)chist.size() >= 8 && gp >= 2) {
+      const int lk_cap = df2_wide_copy_on() ? std::min(wide_depth, max_wide_g) : (kDf2Block - 1);
+      const int want = std::min(gen - (int)out.size(), lk_cap);
+      if (want >= 2) {
+        std::vector<int> pld_out;
+        const bool had_copy = (pld_ctl_.copy_pos >= 0);
+        const int pm = pld_ctl_.propose(chist, cur, want, spec_cost_, false, pos, pld_out);
+        if (pm >= (had_copy ? 2 : 6)) {
+          for (int j = 0; j < pm; ++j) drafts[j] = pld_out[j];
+          df2_lk_g = pm;
+          df2_lk_hit = true;
+        } else if (pm > 0) {
+          pld_ctl_.copy_pos = -1;
         }
       }
-      if (best_pos >= 0) {
-        for (int j = 0; j < want && best_pos + 1 + j < n_h; ++j) {
-          drafts[j] = chist[best_pos + 1 + j];
-          df2_lk_g++;
-        }
-        df2_lk_hit = (df2_lk_g >= 2);
-      }
-    } else if (df2_lk_cd > 0) {
-      --df2_lk_cd;
     }
     size_t chist_sz = chist.size();
     const size_t out0 = out.size();
@@ -2620,8 +2796,21 @@ std::vector<int> GpuModel::df2_spec_loop(
         fflush(tf);
       }
     }
+    if (df2_lk_hit) {
+      pld_ctl_.update(a, g);
+      if (df2_wide_copy_on()) {
+        if (a == g) {
+          if (wide_backoff > 0) --wide_backoff;
+          else if (wide_depth < 11) wide_depth = 11;
+          else if (wide_depth < max_wide_g) wide_depth = max_wide_g;
+        } else {
+          if (g > 7 && a <= 7) wide_backoff = 2;
+          wide_depth = kDf2Block - 1;
+        }
+      }
+    }
     if (k == 0)
-      for (int j = 0; j < g; j++) {
+      for (int j = 0; j < g && j <= kDf2MaxWide; j++) {
         depth_tot[j]++;
         if (j < a) depth_hits[j]++;
       }
@@ -2748,10 +2937,10 @@ std::vector<int> GpuModel::df2_spec_loop(
             (int)out.size(), sec, sec > 0 ? out.size() / sec : 0.0, rounds,
             rounds ? (double)out.size() / rounds : 0.0, rollbacks);
     fprintf(stderr, "dflash2 depth acc:");
-    for (int j = 0; j < kDf2Block && depth_tot[j]; j++)
+    for (int j = 0; j <= kDf2MaxWide && depth_tot[j]; j++)
       fprintf(stderr, " %d:%.3f", j + 1, (double)depth_hits[j] / depth_tot[j]);
     fprintf(stderr, "\ndflash2 verified gamma (conf %.2f):", df2.conf_th);
-    for (int j = 1; j <= kDf2Block; j++)
+    for (int j = 1; j <= kDf2MaxWide + 1; j++)
       if (glen_hist[j]) fprintf(stderr, " %d:%d", j, glen_hist[j]);
     fprintf(stderr, "\ndflash2 time: draft=%.0fms verify=%.0fms rollback=%.0fms\n",
             t_draft, t_verify, t_roll);
@@ -2808,11 +2997,16 @@ std::vector<int> GpuModel::df2_spec_loop_sample(
   const int gamma = std::max(1, std::min(g_env > 0 ? g_env : df2.block_size - 1,
                                          df2.block_size - 1));
   const float T = sampler.temp > 0.f ? sampler.temp : 1.f;
-  std::vector<int> drafts(kDf2Block);
-  std::vector<float> draft_lps(kDf2Block), verify_logits, p_row(g_cfg.vocab), q_row;
-  std::vector<typename Sampler::SDist> q_sd(kDf2Block);
-  int depth_hits[kDf2Block] = {0}, depth_tot[kDf2Block] = {0};
-  int glen_hist[kDf2Block + 1] = {0};
+  std::vector<int> drafts(kDf2MaxWide + 1);
+  std::vector<float> draft_lps(kDf2MaxWide + 1), verify_logits, p_row(g_cfg.vocab), q_row;
+  std::vector<typename Sampler::SDist> q_sd(kDf2MaxWide + 1);
+  int depth_hits[kDf2MaxWide + 1] = {0}, depth_tot[kDf2MaxWide + 1] = {0};
+  int glen_hist[kDf2MaxWide + 2] = {0};
+  int wide_depth = kDf2Block - 1;  // S3: adaptive 7 -> 11 -> 15
+  int wide_backoff = 0;
+  const int max_wide_g = df2_wide_copy_on()
+      ? std::min(kDf2MaxWide, std::max(kDf2Block - 1, (int)kVSnapRows - 1))
+      : (kDf2Block - 1);
   int rounds = 0, rollbacks = 0;
   double t_draft = 0, t_verify = 0, t_roll = 0;
   auto now = [] { return std::chrono::steady_clock::now(); };
@@ -2829,40 +3023,31 @@ std::vector<int> GpuModel::df2_spec_loop_sample(
     Sampler draft_sampler = sampler.fork_stream(0x6a09e667f3bcc909ull ^ (uint64_t)(q + 1));
     Sampler accept_sampler = sampler.fork_stream(0xbb67ae8584caa73bull ^ (uint64_t)(q + 1));
     auto t0 = now();
-    // R5-PERF: Optional exact sampled Prompt Lookup (QWENOX_DF2_SAMPLE_LOOKUP=1).
-    // Deterministic proposal has q(x)=1, so rejection accepts with exact p(x).
+    // S3: Exact sampled Prompt Lookup via PldCostCtl (q(x)=1 -> lossless rejection accept with p(x)).
     static const bool df2_slk_on = [] {
       const char* e = getenv("QWENOX_DF2_SAMPLE_LOOKUP");
       return e && e[0] == '1';
     }();
     bool slk_hit = false;
     int g = 0;
-    if (df2_slk_on && (int)chist.size() >= 16 && gp >= 2) {
-      const int n_h = (int)chist.size();
-      const int want = std::min({gp, gen - (int)out.size(), kDf2Block - 1});
-      const int max_scan = std::min(n_h - 8, 8192);
-      int best_pos = -1, best_mlen = 0;
-      for (int off = n_h - 9; off >= n_h - 1 - max_scan && off >= 7; --off) {
-        if (chist[off] != cur) continue;
-        int m = 1;
-        while (m < 16 && off - m >= 0 && n_h - 1 - m >= 0 &&
-               chist[off - m] == chist[n_h - 1 - m])
-          ++m;
-        if (m >= 8 && m > best_mlen && off + 1 < n_h - m) {
-          best_mlen = m;
-          best_pos = off;
-          if (m >= 12) break;
+    if ((df2_slk_on || df2_wide_copy_on()) && (int)chist.size() >= 8 && gp >= 2) {
+      const int lk_cap = df2_wide_copy_on() ? std::min(wide_depth, max_wide_g) : (kDf2Block - 1);
+      const int want = std::min(gen - (int)out.size(), lk_cap);
+      if (want >= 2) {
+        std::vector<int> pld_out;
+        const bool had_copy = (pld_ctl_.copy_pos >= 0);
+        const int pm = pld_ctl_.propose(chist, cur, want, spec_cost_, true, pos, pld_out);
+        if (pm >= (had_copy ? 2 : 6)) {
+          for (int j = 0; j < pm; ++j) {
+            drafts[j] = pld_out[j];
+            q_sd[j].ids.assign(1, drafts[j]);
+            q_sd[j].pr.assign(1, 1.0f);
+          }
+          g = pm;
+          slk_hit = true;
+        } else if (pm > 0) {
+          pld_ctl_.copy_pos = -1;
         }
-      }
-      if (best_pos >= 0) {
-        for (int j = 0; j < want && best_pos + 1 + j < n_h; ++j) {
-          drafts[j] = chist[best_pos + 1 + j];
-          q_sd[j].ids.assign(1, drafts[j]);
-          q_sd[j].pr.assign(1, 1.0f);
-          g++;
-        }
-        slk_hit = (g >= 2);
-        if (!slk_hit) g = 0;
       }
     }
     if (!slk_hit) {
@@ -2974,7 +3159,20 @@ std::vector<int> GpuModel::df2_spec_loop_sample(
     }
     sampler.rng = target_view.rng;
     auto t2 = now();
-    for (int j = 0; j < g; j++) {
+    if (slk_hit) {
+      pld_ctl_.update(a, g);
+      if (df2_wide_copy_on()) {
+        if (a == g) {
+          if (wide_backoff > 0) --wide_backoff;
+          else if (wide_depth < 11) wide_depth = 11;
+          else if (wide_depth < max_wide_g) wide_depth = max_wide_g;
+        } else {
+          if (g > 7 && a <= 7) wide_backoff = 2;
+          wide_depth = kDf2Block - 1;
+        }
+      }
+    }
+    for (int j = 0; j < g && j <= kDf2MaxWide; j++) {
       depth_tot[j]++;
       if (j < a) depth_hits[j]++;
     }

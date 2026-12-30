@@ -781,6 +781,11 @@ template <class KVT> constexpr int qsa_kvt_id() {
        : std::is_same<KVT, uint16_t>::value     ? 1
                                                 : 0;
 }
+template <class KVT, class VVT> constexpr int qsa_kvt_id2() {
+  return (std::is_same<KVT, KvQ8Block>::value && std::is_same<VVT, KvNvfp4Block>::value)
+             ? 5
+             : qsa_kvt_id<KVT>();
+}
 // decode prefetch (QWENOX_DECODE_PF) sweep ranges
 struct DpfRange { const uint4* p; unsigned long long n; };
 struct DpfSet { DpfRange r[12]; int nr; };
@@ -1082,6 +1087,9 @@ void launch_df2_embed_bf16(const uint16_t* et, const int* tok, float* out, int P
                            hipStream_t st_);
 void launch_df2_topk_part(const float* lg, int V, float* part, int npos, hipStream_t st_);
 void launch_df2_topk_merge(const float* part, float* out, int npos, hipStream_t st_);
+void launch_k_q6k_draft_deq_f16(const uint8_t* codes, __half* out, int cr, int K, hipStream_t st_);
+void launch_k_draft_q2_rescore_q6k(const uint8_t* codes, const float* x, const int* chosen,
+                                   int K, int n, float* partial, hipStream_t st_);
 void launch_df2_select_gpu(bool q80_cb, const int32_t* d_anchor, const float* d_topk,
                            const float* d_selh, const void* d_pred, const void* d_succ,
                            int npos, int rank, int vocab_size, int32_t* d_out_drafts,
@@ -1443,6 +1451,9 @@ void launch_k_qsa_wmma_vseg_nvfp4_v1(int gx, int gy, int gz, int nb, int lds, co
 void launch_k_qsa_wmma_vseg_nvfp4_v2(int gx, int gy, int gz, int nb, int lds, const float* q, const KvNvfp4Block* kc, const KvNvfp4Block* vc, float* out, int dh, int hkv, int hq, QsaVSegs sg, hipStream_t st_);
 void launch_k_qsa_wmma_vseg_q8_v1(int gx, int gy, int gz, int nb, int lds, const float* q, const KvQ8Block* kc, const KvQ8Block* vc, float* out, int dh, int hkv, int hq, QsaVSegs sg, hipStream_t st_);
 void launch_k_qsa_wmma_vseg_q8_v2(int gx, int gy, int gz, int nb, int lds, const float* q, const KvQ8Block* kc, const KvQ8Block* vc, float* out, int dh, int hkv, int hq, QsaVSegs sg, hipStream_t st_);
+void launch_k_qsa_wmma_vseg_q8v4_v1(int gx, int gy, int gz, int nb, int lds, const float* q, const KvQ8Block* kc, const KvNvfp4Block* vc, float* out, int dh, int hkv, int hq, QsaVSegs sg, hipStream_t st_);
+void launch_k_qsa_wmma_vseg_q8v4_v2(int gx, int gy, int gz, int nb, int lds, const float* q, const KvQ8Block* kc, const KvNvfp4Block* vc, float* out, int dh, int hkv, int hq, QsaVSegs sg, hipStream_t st_);
+void launch_k_q8v4_prefill_expand(int gx, int gy, int gz, int nb, int lds, const KvQ8Block* kc, const KvNvfp4Block* vc, uint16_t* kb, uint16_t* vt, int N, const int* ptab, hipStream_t st_);
 void launch_k_rmsnorm_zc_grouped_bf16(int gx, int gy, int gz, int nb, int lds, const uint16_t* x, const float* w, uint16_t* out, int gsize, float eps, int ngroups, float* sc, hipStream_t st_);
 void launch_k_rope_cs(int gx, int gy, int gz, int nb, int lds, float2* tab, int base, int P, const int* d_vb, hipStream_t st_);
 void launch_k_rope_cs_vseg(int gx, int gy, int gz, int nb, int lds, float2* tab, QsaVSegs sg, int R, hipStream_t st_);
@@ -1520,6 +1531,8 @@ void launch_k_qsa_prep_p1_v2(int gx, int gy, int gz, int nb, int lds, const floa
 void launch_k_qsa_prep_p1_v3(int gx, int gy, int gz, int nb, int lds, const float* qg, const float* qnw, float* qs, float* gs, float* kb, const float* vb, const float* knw, void* kc, void* vc, uint16_t* vct, const int* ptab, const int* d_pos, const int* d_rdelta, float eps, hipStream_t st_);
 void launch_k_qsa_prep_p1_v1(int gx, int gy, int gz, int nb, int lds, const float* qg, const float* qnw, float* qs, float* gs, float* kb, const float* vb, const float* knw, void* kc, void* vc, uint16_t* vct, const int* ptab, const int* d_pos, const int* d_rdelta, float eps, hipStream_t st_);
 void launch_k_qsa_prep_p1_v5(int gx, int gy, int gz, int nb, int lds, const float* qg, const float* qnw, float* qs, float* gs, float* kb, const float* vb, const float* knw, void* kc, void* vc, uint16_t* vct, const int* ptab, const int* d_pos, const int* d_rdelta, float eps, hipStream_t st_);
+void launch_k_qsa_prep_p1_v6(int gx, int gy, int gz, int nb, int lds, const float* qg, const float* qnw, float* qs, float* gs, float* kb, const float* vb, const float* knw, void* kc, void* vc, uint16_t* vct, const int* ptab, const int* d_pos, const int* d_rdelta, float eps, hipStream_t st_);
+void launch_k_qsa_step_v6(int gx, int gy, int gz, int nb, int lds, const float* q, const KvQ8Block* kc, const KvNvfp4Block* vc, float* out, const int* d_pos, int dh, int hkv, int hq, const int* selected, bool skip_sparse, const int* ptab, hipStream_t st_);
 void launch_k_qsa_step_v1(int gx, int gy, int gz, int nb, int lds, const float* q, const KvQ8Block* kc, const KvQ8Block* vc, float* out, const int* d_pos, int dh, int hkv, int hq, const int* selected, bool skip_sparse, const int* ptab, hipStream_t st_);
 void launch_k_qsa_step_v2(int gx, int gy, int gz, int nb, int lds, const float* q, const __half* kc, const __half* vc, float* out, const int* d_pos, int dh, int hkv, int hq, const int* selected, bool skip_sparse, const int* ptab, hipStream_t st_);
 void launch_k_qsa_step_v3(int gx, int gy, int gz, int nb, int lds, const float* q, const float* kc, const float* vc, float* out, const int* d_pos, int dh, int hkv, int hq, const int* selected, bool skip_sparse, const int* ptab, hipStream_t st_);
@@ -1546,8 +1559,10 @@ void launch_k_store_kv_bf16(int gx, int gy, int gz, int nb, int lds, const float
 void launch_k_store_kv_fp16(int gx, int gy, int gz, int nb, int lds, const float* k, const float* v, __half* kc, __half* vc, int P, int base, const int* ptab, const int* dbase, uint16_t* vct, hipStream_t st_);
 void launch_k_store_kv_q8(int gx, int gy, int gz, int nb, int lds, const float* k, const float* v, KvQ8Block* kc, KvQ8Block* vc, int P, int base, const int* ptab, const int* dbase, hipStream_t st_);
 void launch_k_store_kv_nvfp4(int gx, int gy, int gz, int nb, int lds, const float* k, const float* v, KvNvfp4Block* kc, KvNvfp4Block* vc, int P, int base, const int* ptab, const int* dbase, hipStream_t st_);
+void launch_k_store_kv_q8v4(int gx, int gy, int gz, int nb, int lds, const float* k, const float* v, KvQ8Block* kc, KvNvfp4Block* vc, int P, int base, const int* ptab, const int* dbase, hipStream_t st_);
 void launch_k_store_kv_q8_vseg(int gx, int gy, int gz, int nb, int lds, const float* k, const float* v, KvQ8Block* kc, KvQ8Block* vc, int R, QsaVSegs sg, hipStream_t st_);
 void launch_k_store_kv_nvfp4_vseg(int gx, int gy, int gz, int nb, int lds, const float* k, const float* v, KvNvfp4Block* kc, KvNvfp4Block* vc, int R, QsaVSegs sg, hipStream_t st_);
+void launch_k_store_kv_q8v4_vseg(int gx, int gy, int gz, int nb, int lds, const float* k, const float* v, KvQ8Block* kc, KvNvfp4Block* vc, int R, QsaVSegs sg, hipStream_t st_);
 void launch_k_topk_wsum(int gx, int gy, int gz, int nb, int lds, const float* pairs, const float* ws, float* out, uint64_t rows_per, int id_stride, uint64_t out_stride, int P, hipStream_t st_, int kpt = 10);
 
 #endif  // QWENOX_SPLIT_TU

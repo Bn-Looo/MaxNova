@@ -27,6 +27,7 @@ use crate::models::{
     discover_hip_runtime_dirs, find_dflash2_path, find_mmproj_for_model, find_sibling_ple_path,
 };
 use crate::policy::choose_fusion_drafter;
+use crate::telemetry::{detect_system_ram_tier, query_ram_telemetry};
 
 pub const VIMG_MAGIC: u32 = 0x5649_4D31; // "VIM1"
 
@@ -338,9 +339,33 @@ impl MaxNovaFusionWorker {
                 map.entry("QWENOX_DF2_GRAPH".into()).or_insert_with(|| "1".into());
             }
         } else if self.draft_mode == "mtp" {
+            map.remove("QWENOX_DFLASH2");
             map.insert("QWENOX_DRAFTER".into(), "chain".into());
         } else if self.draft_mode == "off" {
-            map.insert("QWENOX_DRAFTER".into(), "none".into());
+            map.remove("QWENOX_DFLASH2");
+            map.insert("QWENOX_DRAFTER".into(), "0".into());
+        }
+        // 64GB / 32GB unified-memory hardening (e.g. Ryzen AI Max+ 388 64GB with ~39 GiB free):
+        // keep prefill chunk compact (4096 saves ~1.7 GiB vs 8192), reduce arena slack, and cap
+        // single-block devarena to real available RAM so 32K/128K/256K load without hipMalloc OOM.
+        let ram_tier = detect_system_ram_tier();
+        if ram_tier.tier != "128g" {
+            map.entry("QWENOX_ARENA_SLACK_GB".into())
+                .or_insert_with(|| "0.75".into());
+            if !map.contains_key("QWENOX_ARENA_CAP_GB") {
+                let ram = query_ram_telemetry();
+                let default_cap = if ram_tier.tier == "32g" { 22.0 } else { 40.0 };
+                let cap_gb = match ram.free_gb {
+                    Some(av) if av > 8.0 => (av - 3.5).clamp(16.0, default_cap),
+                    _ => default_cap,
+                };
+                map.insert("QWENOX_ARENA_CAP_GB".into(), format!("{:.2}", cap_gb));
+            }
+            if !map.contains_key("QWENOX_PREFILL_CHUNK")
+                || map.get("QWENOX_PREFILL_CHUNK").map(|v| v.as_str()) == Some("8192")
+            {
+                map.insert("QWENOX_PREFILL_CHUNK".into(), "4096".into());
+            }
         }
         // Inject TheRock / bundled HIP runtime DLL dirs into child PATH only.
         let mut extra_bins: Vec<String> = Vec::new();

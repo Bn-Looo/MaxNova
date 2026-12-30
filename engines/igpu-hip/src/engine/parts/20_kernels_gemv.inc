@@ -3102,9 +3102,9 @@ __global__ void k_rope(float* __restrict__ vec, int nheads, int dh, int rotary,
 
 // --- QSA attention step: one block per q head, threads over positions.
 // kcache/vcache: (pos, hkv*dh) accumulated; current token's k/v already appended.
-template <typename KVT = float>
+template <typename KVT = float, typename VVT = KVT>
 __global__ void k_qsa_step(const float* __restrict__ q, const KVT* __restrict__ kc,
-                           const KVT* __restrict__ vc, float* __restrict__ out,
+                           const VVT* __restrict__ vc, float* __restrict__ out,
                            const int* __restrict__ d_pos, int dh, int hkv, int hq,
                            const int* selected = nullptr, bool skip_sparse = false,
                            const int* __restrict__ ptab = nullptr) {
@@ -4676,6 +4676,74 @@ __global__ void k_store_kv_nvfp4_vseg(const float* __restrict__ k,
   if (l16 == 0) { kc[dst].scale = sk; vc[dst].scale = sv; }
 }
 
+// S4: Asymmetric hybrid Q8-K + NVFP4-V KV store (K=q8g32, V=e2m1 g16).
+// 1 wave32 owns 32 dims: 1 Q8 K-block (lanes 0..31) + 2 NVFP4 V-blocks (lanes 0..15, 16..31).
+__global__ void k_store_kv_q8v4(const float* __restrict__ k,
+                                const float* __restrict__ v,
+                                KvQ8Block* __restrict__ kc,
+                                KvNvfp4Block* __restrict__ vc, int P, int base,
+                                const int* __restrict__ ptab = nullptr,
+                                const int* __restrict__ dbase = nullptr) {
+  const int g = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  if (g >= P * 16) return;
+  const int lane = threadIdx.x & 31, row = g / 16, group = g % 16;
+  const int sub = lane >> 4, l16 = lane & 15;
+  const size_t i = (size_t)row * 512 + group * 32 + lane;
+  const float a = k[i], b = v[i];
+  float ak = fabsf(a), av = fabsf(b);
+#pragma unroll
+  for (int d = 16; d; d >>= 1) ak = fmaxf(ak, __shfl_xor_sync(~0ull, ak, d));
+#pragma unroll
+  for (int d = 8; d; d >>= 1) av = fmaxf(av, __shfl_xor_sync(~0ull, av, d));
+  const __half sk = __float2half_rn(ak == 0 ? 0.f : fmaxf(ak / 127.f, 0x1p-24f));
+  const __half sv = __float2half_rn(av == 0 ? 0.f : fminf(fmaxf(av / 6.f, 0x1p-24f), 65504.f));
+  const float dk = __half2float(sk), dv = __half2float(sv);
+  const int qk = dk == 0 ? 0 : max(-127, min(127, __float2int_rn(a / dk)));
+  const uint8_t qv = f32_to_e2m1_rn(b, dv);
+  const uint8_t qv_hi = (uint8_t)__shfl_xor_sync(~0ull, (int)qv, 1);
+  const int pos = (dbase ? *dbase : base) + row;
+  const int phys = kv_row(ptab, pos);
+  const size_t dstk = (size_t)phys * 16 + group;
+  const size_t dstv = (size_t)phys * 32 + group * 2 + sub;
+  kc[dstk].q[lane] = (int8_t)qk;
+  if (lane == 0) kc[dstk].scale = sk;
+  if ((l16 & 1) == 0) vc[dstv].q[l16 >> 1] = (uint8_t)(qv | (qv_hi << 4));
+  if (l16 == 0) vc[dstv].scale = sv;
+}
+
+__global__ void k_store_kv_q8v4_vseg(const float* __restrict__ k,
+                                     const float* __restrict__ v,
+                                     KvQ8Block* __restrict__ kc,
+                                     KvNvfp4Block* __restrict__ vc, int R,
+                                     QsaVSegs sg) {
+  const int g = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  if (g >= R * 16) return;
+  const int lane = threadIdx.x & 31, row = g / 16, group = g % 16;
+  const int sub = lane >> 4, l16 = lane & 15;
+  const size_t i = (size_t)row * 512 + group * 32 + lane;
+  const float a = k[i], b = v[i];
+  float ak = fabsf(a), av = fabsf(b);
+#pragma unroll
+  for (int d = 16; d; d >>= 1) ak = fmaxf(ak, __shfl_xor_sync(~0ull, ak, d));
+#pragma unroll
+  for (int d = 8; d; d >>= 1) av = fmaxf(av, __shfl_xor_sync(~0ull, av, d));
+  const __half sk = __float2half_rn(ak == 0 ? 0.f : fmaxf(ak / 127.f, 0x1p-24f));
+  const __half sv = __float2half_rn(av == 0 ? 0.f : fminf(fmaxf(av / 6.f, 0x1p-24f), 65504.f));
+  const float dk = __half2float(sk), dv = __half2float(sv);
+  const int qk = dk == 0 ? 0 : max(-127, min(127, __float2int_rn(a / dk)));
+  const uint8_t qv = f32_to_e2m1_rn(b, dv);
+  const uint8_t qv_hi = (uint8_t)__shfl_xor_sync(~0ull, (int)qv, 1);
+  const QsaVSeg& seg = sg.s[(int)sg.rowseg[row]];
+  const int pos = seg.kbase + (row - seg.r0);
+  const int phys = kv_row(seg.ptab, pos);
+  const size_t dstk = (size_t)phys * 16 + group;
+  const size_t dstv = (size_t)phys * 32 + group * 2 + sub;
+  kc[dstk].q[lane] = (int8_t)qk;
+  if (lane == 0) kc[dstk].scale = sk;
+  if ((l16 & 1) == 0) vc[dstv].q[l16 >> 1] = (uint8_t)(qv | (qv_hi << 4));
+  if (l16 == 0) vc[dstv].scale = sv;
+}
+
 // --- end-of-step: pos++, ringpos = (ringpos+1)%9 ----------------------------
 __global__ void k_step_incr(int* __restrict__ d_pos, int* __restrict__ d_ringpos) {
   *d_pos += 1;
@@ -5007,6 +5075,32 @@ __global__ __launch_bounds__(256) void k_qsa_prep_p1(
       }
       if (l16 == 0) { kcn[dst].scale = sk; vcn[dst].scale = sv; }
     }
+  } else if constexpr (KvMode == 5) {
+    if (kc && vc) {
+      const int lane = t & 31, group = kh * 8 + (t >> 5);
+      const int sub = lane >> 4, l16 = lane & 15;
+      const float b_val = vb[idx];
+      float ak = fabsf(kf), av = fabsf(b_val);
+#pragma unroll
+      for (int d = 16; d; d >>= 1) ak = fmaxf(ak, __shfl_xor_sync(~0ull, ak, d));
+#pragma unroll
+      for (int d = 8; d; d >>= 1) av = fmaxf(av, __shfl_xor_sync(~0ull, av, d));
+      const __half sk = __float2half_rn(ak == 0 ? 0.f : fmaxf(ak / 127.f, 0x1p-24f));
+      const __half sv = __float2half_rn(av == 0 ? 0.f : fminf(fmaxf(av / 6.f, 0x1p-24f), 65504.f));
+      const float dk = __half2float(sk), dv = __half2float(sv);
+      const int qk = dk == 0 ? 0 : max(-127, min(127, __float2int_rn(kf / dk)));
+      const uint8_t qv = f32_to_e2m1_rn(b_val, dv);
+      const uint8_t qv_hi = (uint8_t)__shfl_xor_sync(~0ull, (int)qv, 1);
+      const int phys = kv_row(ptab, pos);
+      const size_t dstk = (size_t)phys * 16 + group;
+      const size_t dstv = (size_t)phys * 32 + group * 2 + sub;
+      auto* kcq = (KvQ8Block*)kc;
+      auto* vcn = (KvNvfp4Block*)vc;
+      kcq[dstk].q[lane] = (int8_t)qk;
+      if (lane == 0) kcq[dstk].scale = sk;
+      if ((l16 & 1) == 0) vcn[dstv].q[l16 >> 1] = (uint8_t)(qv | (qv_hi << 4));
+      if (l16 == 0) vcn[dstv].scale = sv;
+    }
   }
 }
 QWENOX_TU_API void launch_k_acc_broadcast4(int gx, int gy, int gz, int nb, int lds, const float* x, float* R, int d,
@@ -5284,6 +5378,14 @@ QWENOX_TU_API void launch_k_qsa_prep_p1_v5(int gx, int gy, int gz, int nb, int l
                                hipStream_t st_) {
   k_qsa_prep_p1<4><<<dim3(gx, gy, gz), nb, lds, st_>>>(qg, qnw, qs, gs, kb, vb, knw, kc, vc, vct, ptab, d_pos, d_rdelta, eps);
 }
+QWENOX_TU_API void launch_k_qsa_prep_p1_v6(int gx, int gy, int gz, int nb, int lds, const float* qg, const float* qnw, float* qs, float* gs, float* kb, const float* vb, const float* knw, void* kc, void* vc, uint16_t* vct, const int* ptab, const int* d_pos, const int* d_rdelta, float eps,
+                               hipStream_t st_) {
+  k_qsa_prep_p1<5><<<dim3(gx, gy, gz), nb, lds, st_>>>(qg, qnw, qs, gs, kb, vb, knw, kc, vc, vct, ptab, d_pos, d_rdelta, eps);
+}
+QWENOX_TU_API void launch_k_qsa_step_v6(int gx, int gy, int gz, int nb, int lds, const float* q, const KvQ8Block* kc, const KvNvfp4Block* vc, float* out, const int* d_pos, int dh, int hkv, int hq, const int* selected, bool skip_sparse, const int* ptab,
+                               hipStream_t st_) {
+  k_qsa_step<KvQ8Block, KvNvfp4Block><<<dim3(gx, gy, gz), nb, lds, st_>>>(q, kc, vc, out, d_pos, dh, hkv, hq, selected, skip_sparse, ptab);
+}
 QWENOX_TU_API void launch_k_qsa_step_v1(int gx, int gy, int gz, int nb, int lds, const float* q, const KvQ8Block* kc, const KvQ8Block* vc, float* out, const int* d_pos, int dh, int hkv, int hq, const int* selected, bool skip_sparse, const int* ptab,
                                hipStream_t st_) {
   k_qsa_step<KvQ8Block><<<dim3(gx, gy, gz), nb, lds, st_>>>(q, kc, vc, out, d_pos, dh, hkv, hq, selected, skip_sparse, ptab);
@@ -5395,6 +5497,10 @@ QWENOX_TU_API void launch_k_store_kv_nvfp4(int gx, int gy, int gz, int nb, int l
                                hipStream_t st_) {
   k_store_kv_nvfp4<<<dim3(gx, gy, gz), nb, lds, st_>>>(k, v, kc, vc, P, base, ptab, dbase);
 }
+QWENOX_TU_API void launch_k_store_kv_q8v4(int gx, int gy, int gz, int nb, int lds, const float* k, const float* v, KvQ8Block* kc, KvNvfp4Block* vc, int P, int base, const int* ptab, const int* dbase,
+                               hipStream_t st_) {
+  k_store_kv_q8v4<<<dim3(gx, gy, gz), nb, lds, st_>>>(k, v, kc, vc, P, base, ptab, dbase);
+}
 QWENOX_TU_API void launch_k_store_kv_q8_vseg(int gx, int gy, int gz, int nb, int lds, const float* k, const float* v, KvQ8Block* kc, KvQ8Block* vc, int R, QsaVSegs sg,
                                hipStream_t st_) {
   k_store_kv_q8_vseg<<<dim3(gx, gy, gz), nb, lds, st_>>>(k, v, kc, vc, R, sg);
@@ -5402,6 +5508,10 @@ QWENOX_TU_API void launch_k_store_kv_q8_vseg(int gx, int gy, int gz, int nb, int
 QWENOX_TU_API void launch_k_store_kv_nvfp4_vseg(int gx, int gy, int gz, int nb, int lds, const float* k, const float* v, KvNvfp4Block* kc, KvNvfp4Block* vc, int R, QsaVSegs sg,
                                hipStream_t st_) {
   k_store_kv_nvfp4_vseg<<<dim3(gx, gy, gz), nb, lds, st_>>>(k, v, kc, vc, R, sg);
+}
+QWENOX_TU_API void launch_k_store_kv_q8v4_vseg(int gx, int gy, int gz, int nb, int lds, const float* k, const float* v, KvQ8Block* kc, KvNvfp4Block* vc, int R, QsaVSegs sg,
+                               hipStream_t st_) {
+  k_store_kv_q8v4_vseg<<<dim3(gx, gy, gz), nb, lds, st_>>>(k, v, kc, vc, R, sg);
 }
 QWENOX_TU_API void launch_k_topk_wsum(int gx, int gy, int gz, int nb, int lds, const float* pairs, const float* ws, float* out, uint64_t rows_per, int id_stride, uint64_t out_stride, int P,
                                hipStream_t st_, int kpt QWENOX_DEF_ARG(10)) {

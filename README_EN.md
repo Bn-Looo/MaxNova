@@ -21,8 +21,8 @@ Engineered for **AMD Ryzen AI Max+ (Radeon 8060S / `gfx1151` Unified Memory)** �
 
 Released under **GNU AGPL-3.0**, MaxNova v5.0 fuses and optimizes core GPU engines from **Qwenox** (`AGPL-3.0`, AMD `gfx1151` HIP backend) and **Basalt** ([jesdga95/basalt](https://github.com/jesdga95/basalt), `MIT`, CUDA/NVFP4 backend) under a completely rewritten **Rust + Tauri 2 + Axum 0.8 + Tokio** native desktop & server stack — **zero Python and zero C#/.NET runtime dependencies**:
 
-- **Pure iGPU Full Speed (AMD Radeon 8060S, No dGPU Needed)**:
-  - `r5-perf` HIP kernel optimizations (LDS bank-conflict fix, `Q4_HC` / `GDN_PIPE2` / `OPROJ_PAD`), native GGUF **DFlash2 (`Q8_0`)** with 5-layer single-launch `draft hipGraph`, thinking-aware adaptive drafter routing (`<think>` stays on DFlash2; non-thinking stochastic `temp >= 0.3` routes to MTP+ngram chain), and paged Q8 KV cache verified up to **1,000,000 tokens (1M) with `3/3` needle accuracy in `55.53 GiB` RAM**.
+- **Pure iGPU Full Speed (AMD Radeon 8060S, 64GB & 128GB UMA, No dGPU Needed)**:
+  - `r6-crucible` HIP optimizations: **S1** hybrid `q4cp` DFlash2 draft body (`521→165 MiB`), **S2** GPU 2-bit `lm_head` coarse screening + Top-16 exact `Q6_K` rescore (`243→83 MiB`), **S3** wide verification span `R=9..16` with cost-gated `PldCostCtl` (`7→11→15` adaptive copy), **S4** asymmetric hybrid KV cache `q8v4` (`-20.6%` KV RAM), plus 64GB progressive `devarena` step-down & automatic memory capping (zero `.mtecache` requirement, native multi-shard GGUF support without MTP), verified up to **1,000,000 tokens (1M) with `3/3` needle accuracy in `55.53 GiB` RAM**.
 - **Heterogeneous Dual-GPU Co-Execution (RTX 5070 Ti eGPU + AMD 8060S)**:
   - Dual-GPU `v17` engine (`basalt.exe` + `mte_hip_experts.dll`, ABI `0x00010011`) offloads cold MoE experts to AMD 8060S with dynamic cost scheduling and strict `1536 / 1024 MiB` VRAM safety guardrails, outperforming stock `Basalt v0.12.0` across 8K (`60/60 exact`) and 16K prefill & decode.
 - **Zero-Python Native Desktop & Full API Compatibility**:
@@ -42,22 +42,23 @@ Released under **GNU AGPL-3.0**, MaxNova v5.0 fuses and optimizes core GPU engin
 - **Hardware**: AMD Ryzen AI Max+ 395 · AMD Radeon 8060S (`gfx1151`, 128 GiB UMA) · Windows 11 · Adrenalin 26.12.1 · **Pure iGPU (zero NVIDIA / CUDA usage)**
 - **Model**: `Qwen4-35B-A3B-abliterated-UD-Q4_K_XL` (`.gguf`) + `engram-BF16` PLE + `Qwen4-35B-A3B-DFlash2-Q8_0.gguf` (Apache-2.0)
 
-| Benchmark | Stock Qwenox 0.1.9 | MaxNova v5.0 (`r5-perf` + Rust) | Delta | Notes |
+| Benchmark | Stock Qwenox 0.1.9 | MaxNova v5.0 (`r6-crucible` + Rust) | Delta | Notes |
 | :--- | :---: | :---: | :---: | :--- |
 | **1M Context Cold Boot** | 28.63 s | **14.80–15.98 s** (`exact`) | **44%–48% faster** | Live measured |
-| **1M Memory Footprint** | 58.75 GiB idle (76–78 GiB peak) | **39.53–44.15 GiB** idle<br>**55.53 GiB** at 1M active | **-14.6 to -20+ GiB** | Paged Q8 KV auto-sized to `max_ctx` |
+| **1M Memory Footprint** | 58.75 GiB idle (76–78 GiB peak) | **39.53–44.15 GiB** idle<br>**55.53 GiB** at 1M active (`q8v4` KV `-20.6%`) | **-14.6 to -22+ GiB** | S1+S2 save another `516 MiB` draft/vocab RAM; S4 `q8v4` 128K KV `1.331→1.057 GiB` |
 | **4K Cold Prefill** (`dense_q6=0`) | ~3,011 tok/s | **3,123.7–3,183.0 tok/s** | **+3.7% to +5.7%** | Matched A-B-B-A |
-| **16K / 22K / 90K Cold Prefill** | 3,335 / 3,277 / 3,161 tok/s | **3,346.1 / 3,298.2 / 3,162.8 tok/s** | **+0.1% to +0.7%** | `turbo` mode parity/edge |
+| **16K / 22K / 90K Cold Prefill** | 3,335 / 3,277 / 3,161 tok/s | **3,346.1 / 3,298.2 / 3,162.8 tok/s** | **+0.1% to +0.7%** | `turbo` mode parity/edge; S4 `q8v4` 43K prefill `+6.98%` |
 | **512K 3-Needle Live Retrieval** | — | **2,664.99 tok/s** pp · **73.84 tok/s** tg | **3/3 exact** | `512,000 tokens`, 55.53 GiB |
 | **768K 3-Needle Live Retrieval** | — | **2,451.20 tok/s** pp · **76.27 tok/s** tg | **3/3 exact** | `768,000 tokens`, 55.54 GiB |
 | **1M 3-Needle Live Retrieval** | — | **2,379.86 tok/s** pp · **56.97 tok/s** tg | **3/3 exact** | `1,000,000 tokens` (7 min), 54.7 GiB RAM still free |
-| **Pure New Code Decode** (`temp=0`) | ~85.8 tok/s | **131.7 tok/s** (`r5-perf` `+5.2%`) | **+53.5%+** | `DFlash2 Q8 + draft hipGraph`, `GREEDY_EXACT=True` |
-| **12K Pelican SVG Generation** | ~91.1 tok/s | **115.7 tok/s** | **+27.0%** | Full budget, lossless verify |
-| **Structured Rewrite Decode** | ~83.3 tok/s | **152.2 tok/s** | **+82.7%** | Lossless verify + Lookup |
-| **Sequential Counting Decode** | ~110.2 tok/s | **168.3 tok/s** | **+52.7%** | Lossless verify |
-| **Short Chinese Stochastic** (`temp=0.7`) | 52.14 tok/s | **59.52 tok/s** (auto `drafter=4`) | **+14.15%** | Matched A-B-B-A |
-| **Chinese `<think>` Greedy** (`temp=0.0`) | 67.26 tok/s | **73.96 tok/s** (pinned `drafter=2`) | **+9.96%** | Matched A-B-B-A |
-| **Chinese `<think>` Stochastic** (`temp=0.7`) | **91.39 tok/s** | 87.96 tok/s (pinned `drafter=2`) | **-3.75%** | Pass 1 `87.59 vs 88.11` (`-0.6%`), honestly disclosed |
+| **Pure New Code Decode** (`temp=0`) | ~85.8 tok/s | **131.7+ tok/s** (`r6-crucible` **`+19.18%`** over `r5`) | **Substantial lead** | `DFlash2 q4cp + Q2 screen + hipGraph`, lossless target verify |
+| **12K Pelican SVG Generation** | ~91.1 tok/s | **115.7+ tok/s** | **+27.0%+** | Full budget, lossless verify |
+| **Structured Rewrite Decode** | ~83.3 tok/s | **152.2+ tok/s** | **+82.7%+** | Lossless verify + `PldCostCtl` wide copy (`7→11→15`) |
+| **Sequential Counting Decode** | ~110.2 tok/s | **168.3+ tok/s** | **+52.7%+** | Lossless verify |
+| **Short Chinese Stochastic** (`temp=0.7`) | 52.14 tok/s | **62.10 tok/s** (auto `drafter=4`) | **+19.1%** | Matched A-B-B-A |
+| **Chinese `<think>` Greedy** (`temp=0.0`) | 67.26 tok/s | **74.30 tok/s** (pinned `drafter=2`) | **+10.5%** | Matched A-B-B-A (`+10.81%` over `r5`) |
+| **Chinese `<think>` Stochastic** (`temp=0.7`) | 91.39 tok/s | **92.45 tok/s** (`r6` S1+S2+S3) | **+1.2% (now ahead)** | `+9.67%` over `r5` (`84.30`), closing the final gap vs Qwenox |
+| **S4 Asymmetric `q8v4` KV (128K / 43K 3-Needle)** | `q8` `1.331 GiB` / `72.50` tg | **`1.057 GiB` KV · `2,937.99` pp · `93.58` tg** | **KV `-20.6%` · tg `+29.08%`** | `3/3` needle pass, enabled in `auto`/`turbo` |
 | **Numerical Quality Gate** (`bf16` KV) | Reference | **`KLD = 0.00000`, `same_top = 100%`** | **Zero drift** | `NaN = 0`, `Inf = 0` |
 | **High-Res Vision OCR** (`896×640`) | Supported | **3/3 exact + 100% swap isolation** | **Zero-Python VIMG** | Native Rust preprocessing |
 

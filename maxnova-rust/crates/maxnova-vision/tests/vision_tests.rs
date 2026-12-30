@@ -125,8 +125,7 @@ fn extract_images_and_status_json() {
     assert_eq!(status["max_edge_px"], 768);
     assert_eq!(status["cache_entries"], 2);
 
-    let mmproj_env = std::env::var("MAXNOVA_TEST_MMPROJ").unwrap_or_default();
-    let mmproj = Path::new(&mmproj_env);
+    let mmproj = Path::new(r"C:\AI-work\qwenox-models\mmproj-BF16.gguf");
     if mmproj.is_file() {
         let info = inspect_mmproj(mmproj);
         assert!(info.size_mb > 100.0);

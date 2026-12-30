@@ -279,15 +279,15 @@ pub fn derive_search_dirs(model_path: &str, extra_dirs: &[PathBuf]) -> Vec<PathB
         }
     }
 
-    // Optional user-configured model directories
-    for env_var in ["MAXNOVA_MODELS_DIR", "QWENOX_MODELS_DIR"] {
-        if let Ok(d) = std::env::var(env_var) {
-            if !d.is_empty() {
-                push_unique_dir(&mut dirs, &mut seen, PathBuf::from(d));
-            }
-        }
+    // Common AI-work model directories
+    for cand in [
+        r"C:\AI-work\qwenox-models",
+        r"C:\AI-work\models",
+        r"C:\AI-work\strata-models",
+        r"C:\Models",
+    ] {
+        push_unique_dir(&mut dirs, &mut seen, PathBuf::from(cand));
     }
-    push_unique_dir(&mut dirs, &mut seen, PathBuf::from(r"C:\Models"));
 
     dirs
 }

@@ -9,8 +9,8 @@ use serde_json::json;
 use std::collections::HashSet;
 use std::path::Path;
 
-const GGUF_MODEL: &str = ""; // Set MAXNOVA_TEST_GGUF env var for local real-model parity test
-const BASALT_MODEL: &str = ""; // Set MAXNOVA_TEST_BASALT env var for local real-model parity test
+const GGUF_MODEL: &str = r"C:\AI-work\qwenox-models\Qwen4-35B-A3B-abliterated-UD-Q4_K_XL\UD-Q4_K_XL\Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf";
+const BASALT_MODEL: &str = r"C:\Users\Administrator\AppData\Local\Basalt\models\Swift-Qwen4-35B-A3B-Heretic.basalt";
 
 #[test]
 fn byte_alphabet_round_trip_all_bytes() {

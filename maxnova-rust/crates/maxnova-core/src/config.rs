@@ -31,7 +31,7 @@ pub fn vision_res_max_px(tier: &str) -> u32 {
 /// Verified v5.0 base environment flags passed to `maxnova-igpu-engine.exe`.
 pub fn v5_base_env() -> BTreeMap<String, String> {
     let pairs = [
-        ("QWENOX_KV_TYPE", "q8"),
+        ("QWENOX_KV_TYPE", "q8v4"),
         ("QWENOX_KV_DYNAMIC", "1"),
         ("QWENOX_RCKPT_WARM", "2"),
         ("QWENOX_PLOAD_FAST", "1"),
@@ -42,9 +42,12 @@ pub fn v5_base_env() -> BTreeMap<String, String> {
         ("QWENOX_Q4_D9_EXT", "1"),
         ("QWENOX_Q4_OPROJ_PAD", "1"),
         ("QWENOX_DRAFTER", "dflash2"),
-        ("QWENOX_DF2_WQ8", "1"),
+        ("QWENOX_DF2_WQ4", "1"),
+        ("QWENOX_DRAFT_Q2", "1"),
         ("QWENOX_DF2_CONF", "0.45"),
         ("QWENOX_DF2_LOOKUP", "1"),
+        ("QWENOX_DF2_SAMPLE_LOOKUP", "1"),
+        ("QWENOX_DF2_WIDE_COPY", "1"),
     ];
     pairs
         .into_iter()
@@ -75,6 +78,7 @@ pub fn resolve_v5_mode(mode_name: &str) -> V5ModePreset {
     let mut env = v5_base_env();
     match mode {
         "exact_lowmem" => {
+            env.insert("QWENOX_KV_TYPE".into(), "q8".into());
             env.insert("QWENOX_GGUF_DENSE_Q6".into(), "0".into());
             env.insert("QWENOX_PREFILL_CHUNK".into(), "4096".into());
             V5ModePreset {

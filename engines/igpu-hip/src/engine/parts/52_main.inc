@@ -634,7 +634,7 @@ int main(int argc, char** argv) {
         }
       }
     }
-    devarena_init(ckpt, maxctx);
+    devarena_init(ckpt, maxctx, !vision_tower.empty());
     load_arena(ckpt);
     v2_init(ckpt);
     GpuModel m(ckpt, maxctx, ple_on);
@@ -726,7 +726,7 @@ int main(int argc, char** argv) {
   }
 
   memstats_capture_hip_baseline();
-  devarena_init(ckpt, maxctx);
+  devarena_init(ckpt, maxctx, !vision_tower.empty());
   load_arena(ckpt);
   v2_init(ckpt);
 

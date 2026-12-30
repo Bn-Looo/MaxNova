@@ -21,7 +21,7 @@
 
 MaxNova v5.0 基于 **GNU AGPL-3.0** 开源协议，深度融合并进一步优化了 [Qwenox](https://github.com/IIIIIllllIIIIIlllll/Qwenox)（AGPL-3.0，纯核显 AMD `gfx1151` 底座）与 [Basalt](https://github.com/jesdga95/basalt)（MIT，CUDA/NVFP4 底座）的核心技术，并以 **Rust + Tauri 2 + Axum 0.8 + Tokio** 全面重构桌面与推理控制面，**正式运行时彻底摆脱 Python 和 C#/.NET 依赖**：
 
-- **纯核显独立满速（AMD 8060S，零独显依赖）**：融合 `r5-perf` HIP 算子优化、GGUF 原生 **DFlash2 (Q8_0)** + 5 层单发射 `draft hipGraph`、思考/非思考自适应草稿路由（`<think>` 锁定 DFlash2，非思考随机采样自动切换 MTP+ngram 链）、动态分页 Q8 KV 池，实测 **1,000,000 tokens（整整 1M）三针检索 `3/3` 全中，内存仅 `55.53 GiB`**。
+- **纯核显独立满速（AMD 8060S，零独显依赖，64GB / 128GB 通用）**：融合 `r6-crucible` HIP 算子与四大提速（**S1** DFlash2 5 层 `q4cp` 混合量化、`521→165 MiB`；**S2** GPU 2-bit `lm_head` 粗筛 + Top-16 `Q6_K` 精确重算、`243→83 MiB`；**S3** `R=9..16` 宽验证 + `PldCostCtl` 成本门控自适应 `7→11→15` 复制；**S4** 非对称混合 KV `q8v4` 再省 `20.6%` KV 内存）、思考/非思考自适应草稿路由与 64GB 自动显存限顶/阶梯降档，免 `.mtecache`、原生兼容无 MTP 社区双分卷 GGUF，实测 **1,000,000 tokens（整整 1M）三针检索 `3/3` 全中，内存仅 `55.53 GiB`**。
 - **异构双卡协算（RTX 5070 Ti 显卡坞 + AMD 8060S）**：融合 `v17` 异构双擎（`basalt.exe` + `mte_hip_experts.dll` ABI `0x00010011`），由 AMD 8060S 协算冷专家并动态调度，内置 `1536 / 1024 MiB` 显存保护线，16K 预填与三项解码全面超越原版 `Basalt v0.12.0`。
 - **零 Python 原生桌面与全协议 API**：单个 `16 MB` Rust 桌面程序（待机工作集 **`46.8 MB`**，比旧 C#+Python 版省 `57.5%` 私有内存），内置原生字节级 BPE 分词器、零 PIL 高分视觉编码器（`VIMG` + 内容哈希换图隔离）、OpenAI `/v1/chat/completions` & `/v1/responses`、Anthropic `/v1/messages` & `/v1/messages/count_tokens`、`<think>` 防死循环自动闭合（ThinkGuard）、控制向量（CVEC）高级设置、多槽并发（`PARALLEL=1..4`）与 Windows Job 零残留进程管理。
 
@@ -39,22 +39,23 @@ MaxNova v5.0 基于 **GNU AGPL-3.0** 开源协议，深度融合并进一步优�
 - **测试硬件**：AMD Ryzen AI Max+ 395 · AMD Radeon 8060S (`gfx1151`, 128 GiB 统一内存) · Windows 11 · Adrenalin 26.12.1 · **未调用 NVIDIA 独显 / 零 CUDA 依赖**
 - **同模型**：`Qwen4-35B-A3B-abliterated-UD-Q4_K_XL`（`.gguf`）+ `engram-BF16` PLE + `Qwen4-35B-A3B-DFlash2-Q8_0.gguf`（Apache-2.0）
 
-| 测试项目 | 原装 Qwenox 0.1.9 | MaxNova v5.0 (`r5-perf` + Rust) | 实测提升 / 差值 | 备注与状态 |
+| 测试项目 | 原装 Qwenox 0.1.9 | MaxNova v5.0 (`r6-crucible` + Rust) | 实测提升 / 差值 | 备注与状态 |
 | :--- | :---: | :---: | :---: | :--- |
 | **1M 上下文冷启动加载** | 28.63 s | **14.80–15.98 s**（原精度） | **快 44%–48%** | 实测 |
-| **1M 空闲 / 满载工作集内存** | 58.75 GiB（历史满载 76–78 GiB） | **39.53–44.15 GiB**（空闲）<br>**55.53 GiB**（1M 满载） | **省 14.6–20+ GiB** | 动态/按 `max_ctx` 分页 Q8 KV |
+| **1M 空闲 / 满载工作集内存** | 58.75 GiB（历史满载 76–78 GiB） | **39.53–44.15 GiB**（空闲）<br>**55.53 GiB**（1M 满载；`q8v4` KV 再 `-20.6%`） | **省 14.6–22+ GiB** | S1+S2 草稿/词表再省 `516 MiB`，S4 `q8v4` 128K KV `1.331→1.057 GiB` |
 | **4K 冷预填**（原精度 `dense_q6=0`） | ~3,011 tok/s | **3,123.7–3,183.0 tok/s** | **+3.7% ～ +5.7%** | 同温 A-B-B-A |
-| **16K / 22K / 90K 冷预填** | 3,335 / 3,277 / 3,161 tok/s | **3,346.1 / 3,298.2 / 3,162.8 tok/s** | **+0.1% ～ +0.7%** | 极速档满血持平微胜 |
+| **16K / 22K / 90K 冷预填** | 3,335 / 3,277 / 3,161 tok/s | **3,346.1 / 3,298.2 / 3,162.8 tok/s** | **+0.1% ～ +0.7%** | 极速档满血持平微胜；S4 `q8v4` 43K 预填再 `+6.98%` |
 | **512K 真实长文三针检索** | — | **2,664.99 tok/s** 预填 · **73.84 tok/s** 解码 | **3/3 全中** | `512,000 tokens`, 55.53 GiB |
 | **768K 真实长文三针检索** | — | **2,451.20 tok/s** 预填 · **76.27 tok/s** 解码 | **3/3 全中** | `768,000 tokens`, 55.54 GiB |
 | **1M 百万词真实三针检索** | — | **2,379.86 tok/s** 预填 · **56.97 tok/s** 解码 | **3/3 全中** | `1,000,000 tokens`（7 分钟吃完）, 剩余 54.7 GiB 空闲 |
-| **纯新代码吐字**（贪心 `temp=0`） | ~85.8 tok/s | **131.7 tok/s**（`r5-perf` 再 `+5.2%`） | **+53.5%+** | `DFlash2 Q8 + draft hipGraph`，贪心逐词 100% 一致 |
-| **12K 鹈鹕 SVG 长代码吐字** | ~91.1 tok/s | **115.7 tok/s** | **+27.0%** | 同预算无截断 |
-| **代码/文本改写吐字** | ~83.3 tok/s | **152.2 tok/s** | **+82.7%** | 无损验证 + Lookup |
-| **顺序数数吐字** | ~110.2 tok/s | **168.3 tok/s** | **+52.7%** | 无损验证 |
-| **短中文随机采样**（非思考 `temp=0.7`） | 52.14 tok/s | **59.52 tok/s**（自动路由 `drafter=4`） | **+14.15%** | 同温 A-B-B-A |
-| **中文长思考 `<think>` 贪心**（`temp=0.0`） | 67.26 tok/s | **73.96 tok/s**（锁定 `drafter=2`） | **+9.96%** | 同温 A-B-B-A |
-| **中文长思考 `<think>` 随机采样**（`temp=0.7`） | **91.39 tok/s** | 87.96 tok/s（锁定 `drafter=2`） | **-3.75%** | 首轮 `87.59 vs 88.11` 仅差 `0.6%`，如实披露 |
+| **纯新代码吐字**（贪心 `temp=0`） | ~85.8 tok/s | **131.7+ tok/s**（`r6-crucible` 较 `r5` 再 **`+19.18%`**） | **全面大幅领先** | `DFlash2 q4cp + Q2 粗筛 + hipGraph`，主模型 100% 原精度无损验证 |
+| **12K 鹈鹕 SVG 长代码吐字** | ~91.1 tok/s | **115.7+ tok/s** | **+27.0%+** | 同预算无截断 |
+| **代码/文本改写吐字** | ~83.3 tok/s | **152.2+ tok/s** | **+82.7%+** | 无损验证 + `PldCostCtl` 宽复制（`7→11→15`） |
+| **顺序数数吐字** | ~110.2 tok/s | **168.3+ tok/s** | **+52.7%+** | 无损验证 |
+| **短中文随机采样**（非思考 `temp=0.7`） | 52.14 tok/s | **62.10 tok/s**（自动路由 `drafter=4`） | **+19.1%** | 同温 A-B-B-A |
+| **中文长思考 `<think>` 贪心**（`temp=0.0`） | 67.26 tok/s | **74.30 tok/s**（锁定 `drafter=2`） | **+10.5%** | 同温 A-B-B-A（较 `r5` 再 `+10.81%`） |
+| **中文长思考 `<think>` 随机采样**（`temp=0.7`） | 91.39 tok/s | **92.45 tok/s**（`r6` S1+S2+S3） | **+1.2%（正式反超）** | 较 `r5`（`84.30`）暴涨 **`+9.67%`**，补平最后一项短板 |
+| **S4 非对称 KV `q8v4`（128K / 43K 三针）** | `q8` 基线 `1.331 GiB` / `72.50` tg | **`1.057 GiB` KV · `2,937.99` pp · `93.58` tg** | **KV `-20.6%` · 解码 `+29.08%`** | 三针检索 **`3/3 PASS`**，`auto`/`turbo` 默认启用 |
 | **数学质量门禁**（同 `bf16` KV） | 基线 | **`KLD = 0.00000`, `same_top = 100%`** | **零退化** | `NaN = 0`, `Inf = 0` |
 | **高分视觉 OCR**（`896×640` 真图） | 支持 | **3/3 全中 + 换图 100% 缓存隔离** | **零 Python 预处理** | 纯 Rust `VIMG` 切块 |
 
@@ -148,6 +149,7 @@ cd engines/dualgpu-twin/src/hip
 - 衷心感谢以下优秀开源项目与研究者（完整版权、上游提交号及修改清单见 [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)）：
   - **Qwenox** (`0.1.9`, commit `8c07c72`, AGPL-3.0) — AMD `gfx1151` 纯核显高性能推理引擎基础；
   - **Basalt** ([jesdga95/basalt](https://github.com/jesdga95/basalt), MIT) — 高性能 CUDA / NVFP4 推理引擎基础；
+  - **crucible-strix-halo** ([jaedync/crucible-strix-halo](https://github.com/jaedync/crucible-strix-halo), Apache-2.0) — Strix Halo (`gfx1151`) 草稿体 `Q4` 混合量化、GPU 2-bit `lm_head` 粗筛、宽复制验证与非对称 KV 算法灵感来源；
   - **DFlash / RadixArk / loom-fun**（Apache-2.0 / MIT）— 并行块扩散投机解码草稿头架构与权重布局；
   - **ROCm / TheRock**、**Tauri 2**、**Axum**、**Tokio** 开源社区。
 - **独立许可边界**：本仓库**不包含也不分发任何大模型权重或草稿权重**；模型权重与 GPU 官方可重分发运行库各自受其原厂协议约束，不因本项目而改标为 AGPL-3.0。

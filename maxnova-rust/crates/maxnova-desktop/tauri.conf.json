@@ -1,0 +1,25 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "MaxNova v5.0",
+  "version": "5.0.0",
+  "identifier": "com.maxnova.desktop",
+  "build": {},
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": false,
+    "shortDescription": "MaxNova v5.0 Native Rust AI Inference Studio",
+    "longDescription": "MaxNova v5.0 Native Rust AI Inference Studio (zero Python, zero .NET runtime, zero dGPU WebView2 VRAM).",
+    "publisher": "MaxNova Team",
+    "copyright": "Copyright (c) 2026 MaxNova Team (AGPL-3.0)",
+    "icon": [
+      "icons/maxnova.ico",
+      "icons/maxnova-logo.png"
+    ]
+  }
+}

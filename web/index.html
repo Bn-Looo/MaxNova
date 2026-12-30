@@ -1,0 +1,1008 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="emerald-tactical" data-card-style="capsule">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="color-scheme" content="dark light" />
+  <title>MaxNova</title>
+  <link rel="icon" href="/favicon.ico" />
+  <link rel="stylesheet" href="/maxnova.css" />
+</head>
+<body data-bg-mood="tactical-glow">
+  <div class="app-shell">
+    <!-- TOP BAR (MaxTool Signature Header) -->
+    <header class="topbar">
+      <div class="brand-group">
+        <img class="brand-logo" src="/assets/maxnova-logo-64.png" alt="MaxNova" />
+        <div class="brand-title">
+          <span class="brand-name">MaxNova</span>
+          <span class="brand-ver" id="topEngineVer">v5.0</span>
+        </div>
+        <span class="state-pill loading" id="topStatePill">
+          <span class="state-dot"></span>
+          <span id="topStateText">正在连接…</span>
+        </span>
+        <span class="v4-badge" id="topVisionBadge" title="mmproj 视觉编码模块状态">视觉: 检测中</span>
+        <span class="v4-badge mono" id="topQueueBadge" title="多客户端并发调度队列">队列 0/0</span>
+      </div>
+
+      <nav class="nav-pills" aria-label="主导航">
+        <button type="button" class="nav-btn active" data-view="dashboard">总控台</button>
+        <button type="button" class="nav-btn" data-view="profiles">方案与调优</button>
+        <button type="button" class="nav-btn" data-view="chat">对话</button>
+        <button type="button" class="nav-btn" data-view="history">运行记录</button>
+      </nav>
+
+      <div class="topbar-actions">
+        <button type="button" class="btn btn-sm" id="btnOpenAppearance">外观</button>
+        <button type="button" class="btn btn-sm" id="btnQuickLogs">日志</button>
+      </div>
+    </header>
+
+    <!-- MAIN CONTENT -->
+    <main class="main-body">
+      <!-- ==================== VIEW 1: 总控台 ==================== -->
+      <section class="view active" id="view-dashboard">
+        <div class="bento-card dash-hero">
+          <div class="dash-model-info">
+            <div class="dash-model-row">
+              <span class="dash-model-name" id="dashModelName">Swift-Qwen4-35B-A3B-Heretic</span>
+              <span class="mode-tag" id="dashModeBadge">硬件检测中</span>
+            </div>
+            <div class="dash-sub">
+              <span id="dashProfileLabel">当前方案：均衡 256K</span>
+              <span>·</span>
+              <span id="dashEngineSub">原生分词 · 显存保护 ≥1024 MiB</span>
+            </div>
+          </div>
+          <div class="dash-hero-right">
+            <button type="button" class="ctx-trigger" id="btnCtxQuick" title="快捷切换上下文长度">
+              <span class="ctx-trigger-lbl">上下文</span>
+              <span class="ctx-trigger-val num" id="dashCtxVal">256K</span>
+              <span class="ctx-trigger-caret">▾</span>
+            </button>
+            <button type="button" class="btn btn-sm" id="btnSwitchModel">切换模型 ›</button>
+          </div>
+        </div>
+
+        <div class="bento-card telemetry-board">
+          <div class="charts-row">
+            <div class="chart-box">
+              <div class="chart-head">
+                <div class="chart-title-wrap">
+                  <span class="chart-label">解码</span>
+                  <span class="chart-big-val dec num" id="bigDecVal">—<span class="chart-unit">t/s</span></span>
+                </div>
+                <div class="chart-meta num" id="bigDecMeta">草稿 — · 峰值 —</div>
+              </div>
+              <div class="chart-canvas-wrap">
+                <canvas id="cvDecode"></canvas>
+              </div>
+            </div>
+
+            <div class="chart-box">
+              <div class="chart-head">
+                <div class="chart-title-wrap">
+                  <span class="chart-label">预填充</span>
+                  <span class="chart-big-val pp num" id="bigPpVal">—<span class="chart-unit">t/s</span></span>
+                </div>
+                <div class="chart-meta num" id="bigPpMeta">KV 复用 — · 首字 —</div>
+              </div>
+              <div class="chart-canvas-wrap">
+                <canvas id="cvPrefill"></canvas>
+              </div>
+            </div>
+          </div>
+
+          <div class="live-status-bar">
+            <span id="liveTickerLeft">等待引擎就绪…</span>
+            <span class="mono" id="liveTickerRight">127.0.0.1:18098</span>
+          </div>
+          <div class="live-status-bar" id="diskCacheWarnBar" style="display:none;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.35);border-radius:10px;padding:6px 10px;margin-top:6px">
+            <span id="diskCacheWarnText" style="color:var(--warn)">磁盘会话缓存达到上限</span>
+            <button type="button" class="btn btn-xs" id="btnExpandDiskCache">一键扩容至 4096 MiB</button>
+          </div>
+
+          <!-- 4x2 Hardware & Engine Telemetry Grid -->
+          <div class="metrics-grid">
+            <div class="metric-tile">
+              <div class="metric-top"><span>CPU 占用</span><span class="metric-sub" id="mCpuCores">—</span></div>
+              <div class="metric-val num" id="mCpuVal">—</div>
+              <canvas class="mini-spark" id="spCpu"></canvas>
+            </div>
+            <div class="metric-tile">
+              <div class="metric-top"><span>主机内存</span><span class="metric-sub num" id="mRamPct">—</span></div>
+              <div class="metric-val num" id="mRamVal">—</div>
+              <div class="mini-bar"><div class="mini-bar-fill" id="barRam"></div></div>
+            </div>
+            <div class="metric-tile">
+              <div class="metric-top"><span id="lblEgpuTemp">独显温度</span><span class="metric-sub">eGPU</span></div>
+              <div class="metric-val num" id="mTempVal">—</div>
+              <canvas class="mini-spark" id="spTemp"></canvas>
+            </div>
+            <div class="metric-tile">
+              <div class="metric-top"><span>上下文占用</span><span class="metric-sub num" id="mCtxPct">—</span></div>
+              <div class="metric-val num" id="mCtxVal">—</div>
+              <div class="mini-bar"><div class="mini-bar-fill" id="barCtx"></div></div>
+            </div>
+            <div class="metric-tile">
+              <div class="metric-top"><span id="lblEgpuUtil">独显占用</span><span class="metric-sub" id="mGpuRole">主算</span></div>
+              <div class="metric-val num" id="mGpuVal">—</div>
+              <canvas class="mini-spark" id="spGpu"></canvas>
+            </div>
+            <div class="metric-tile">
+              <div class="metric-top"><span id="lblEgpuVram">独显显存</span><span class="metric-sub num" id="mVramFree">余 —</span></div>
+              <div class="metric-val num" id="mVramVal">—</div>
+              <div class="mini-bar"><div class="mini-bar-fill" id="barVram"></div></div>
+            </div>
+            <div class="metric-tile">
+              <div class="metric-top"><span id="lblEgpuPwr">独显功耗</span><span class="metric-sub">实时</span></div>
+              <div class="metric-val num" id="mPwrVal">—</div>
+              <canvas class="mini-spark" id="spPwr"></canvas>
+            </div>
+            <div class="metric-tile">
+              <div class="metric-top"><span>专家命中</span><span class="metric-sub" id="mExpSub">核显协同</span></div>
+              <div class="metric-val num" id="mExpVal">—</div>
+              <div class="mini-bar"><div class="mini-bar-fill" id="barExp"></div></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="bento-card dash-service-strip">
+          <div class="endpoint-copy" id="btnCopyEndpoint" title="点击复制 OpenAI 兼容接口地址">
+            <strong id="endpointUrl">http://127.0.0.1:18098/v1</strong>
+            <span>· 仅本机回环 · 托盘常驻不卸载模型</span>
+          </div>
+          <div class="strip-right">
+            <button type="button" class="btn btn-xs" id="btnAutoStop">空闲自动停止：关</button>
+          </div>
+        </div>
+
+        <div class="golden-actions">
+          <button type="button" class="btn btn-primary golden-btn" id="btnToggleService">▶ 启动服务</button>
+          <button type="button" class="btn golden-btn" id="btnDualGpu">显卡配置</button>
+          <button type="button" class="btn golden-btn" id="btnAgentCfg">Agent 配置</button>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW 2: 方案与调优 ==================== -->
+      <section class="view" id="view-profiles">
+        <div class="profiles-layout">
+          <aside class="bento-card profile-rail">
+            <div class="section-head" style="margin-bottom:2px">
+              <span class="section-title"><span class="card-bar"></span>方案</span>
+              <button type="button" class="btn btn-xs btn-primary" id="btnNewProfile">＋ 新建</button>
+            </div>
+            <div class="rail-list scroll-y" id="profileList"></div>
+            <div style="display:flex;gap:6px">
+              <button type="button" class="btn btn-xs" style="flex:1" id="btnExportProfile">导出</button>
+              <button type="button" class="btn btn-xs" style="flex:1" id="btnImportProfile">导入</button>
+              <button type="button" class="btn btn-xs btn-danger" id="btnDeleteProfile">删除</button>
+            </div>
+            <input type="file" id="fileImportProfile" accept=".json" style="display:none" />
+          </aside>
+
+          <div class="bento-card profile-editor">
+            <div class="subtab-bar">
+              <div class="subtabs">
+                <button type="button" class="subtab-btn active" data-subtab="weights">模型与权重</button>
+                <button type="button" class="subtab-btn" data-subtab="infer">推理与性能</button>
+                <button type="button" class="subtab-btn" data-subtab="local">本机与服务</button>
+                <button type="button" class="subtab-btn" data-subtab="logs">运行日志</button>
+              </div>
+              <span class="field-hint" id="editingProfileLabel">正在编辑：—</span>
+            </div>
+
+            <div class="subtab-body scroll-y">
+              <!-- Subtab 1: 模型与权重 -->
+              <div class="subtab-pane active" id="subtab-weights">
+                <div class="field">
+                  <label class="field-label" for="pfName">方案名称</label>
+                  <input class="input" id="pfName" placeholder="例如：均衡 256K" />
+                </div>
+
+                <div class="field">
+                  <span class="field-label">推理硬件模式</span>
+                  <div class="arch-grid">
+                    <button type="button" class="arch-card active" data-arch="egpu">
+                      <strong>独显协同模式 (.basalt)</strong>
+                      <span id="archDescEgpu">NVIDIA RTX 独显主算 + AMD Radeon 核显协算 · 35B 最高 1M · 支持全量采样与投机草稿</span>
+                    </button>
+                    <button type="button" class="arch-card" data-arch="igpu">
+                      <strong>核显 / 双卡 GGUF 模式 (.gguf)</strong>
+                      <span id="archDescIgpu">AMD Radeon 统一内存核显运行（插 RTX 50 系显卡坞可双卡合体）· 免缓存极速预填</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="field">
+                  <div class="field-label">
+                    <span>主模型权重文件</span>
+                    <span id="pfModelStatus" class="file-check-ok">✓ 已就绪</span>
+                  </div>
+                  <div style="display:flex;gap:8px">
+                    <select class="select" id="pfModelSelect" style="flex:1"></select>
+                    <button type="button" class="btn btn-sm" id="btnRescanModels">重新扫描</button>
+                  </div>
+                  <input class="input mono" id="pfModelPath" placeholder="模型绝对路径 (.basalt 或 35B 分片 .gguf 第 1 片)" />
+                  <span class="field-hint">支持扫描本机 Basalt / Qwenox / Strata 模型目录（只读引用，绝不改动原权重文件）。</span>
+                </div>
+              </div>
+
+              <!-- Subtab 2: 推理与性能 -->
+              <div class="subtab-pane" id="subtab-infer">
+                <div class="field">
+                  <div class="field-label">
+                    <span>最大上下文长度</span>
+                    <span class="mono" id="pfCtxReadout">262,144 tokens</span>
+                  </div>
+                  <div class="pill-group" id="pfCtxPills"></div>
+                  <div class="field-hint" id="pfCtxHint" aria-live="polite"></div>
+                </div>
+
+                <div id="egpuTuningSection" class="form-grid-2">
+                  <div class="field">
+                    <label class="field-label" for="pfKvFmt">KV 缓存精度</label>
+                    <select class="select" id="pfKvFmt">
+                      <option value="nvfp4">nvfp4（4-bit，最省显存·推荐）</option>
+                      <option value="k8v4">k8v4（K8/V4 非对称·高召回·0.12.0）</option>
+                      <option value="k8v5">k8v5（K8/V5 非对称·均衡·0.12.0）</option>
+                      <option value="int8">int8（8-bit 均衡）</option>
+                      <option value="fp16">fp16（全半精度）</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="pfKvRes">显存驻留 KV 长度</label>
+                    <select class="select" id="pfKvRes">
+                      <option value="32768">32K（约 165 MiB·推荐）</option>
+                      <option value="65536">64K（约 330 MiB）</option>
+                      <option value="131072">128K（约 660 MiB）</option>
+                      <option value="0">0（关闭常驻限制）</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <div class="field-label">
+                      <label for="pfVramRes">独显显存预留 (MiB)</label>
+                      <span class="field-hint">.basalt 底线 ≥ 512 · 双卡 GGUF ≥ 1536</span>
+                    </div>
+                    <input class="input mono" type="number" id="pfVramRes" min="512" max="12288" step="64" />
+                  </div>
+                  <div class="field">
+                    <div class="field-label">
+                      <label for="pfRamRes">主机内存预留 (MiB)</label>
+                      <span class="field-hint">给系统与浏览器留余量</span>
+                    </div>
+                    <input class="input mono" type="number" id="pfRamRes" min="1024" max="32768" step="256" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="pfConvRam">会话内存缓存 (MiB)</label>
+                    <input class="input mono" type="number" id="pfConvRam" min="0" max="4096" step="128" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="pfConvDisk">会话磁盘缓存 (MiB)</label>
+                    <input class="input mono" type="number" id="pfConvDisk" min="0" max="65536" step="256" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="pfEgpuKernel">独显引擎内核路由</label>
+                    <select class="select" id="pfEgpuKernel">
+                      <option value="auto">auto · 智能双核（默认 v16 · 非对称 KV/多槽切 0.12.0）</option>
+                      <option value="v16_twin">v16_twin · 双擎核显协算（100K+ 满速）</option>
+                      <option value="basalt_012">basalt_012 · Basalt v0.12.0（只读路由）</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="pfModeOverride">相位调度策略</label>
+                    <select class="select" id="pfModeOverride">
+                      <option value="auto">自动相位切换（推荐）</option>
+                      <option value="mall2">解码优先 (mall2)</option>
+                      <option value="single_overlap">预填优先 (overlap)</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="pfPrefillLim">Prefill 分块上限</label>
+                    <select class="select" id="pfPrefillLim">
+                      <option value="8192">auto:8K</option>
+                      <option value="16384">auto:16K</option>
+                      <option value="32768">auto:32K（推荐）</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="pfCpuShare">预填协同分担比 (0.0–1.0)</label>
+                    <input class="input mono" type="number" id="pfCpuShare" min="0" max="1" step="0.05" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="pfMaxRows">核显预填最大批行数</label>
+                    <input class="input mono" type="number" id="pfMaxRows" min="64" max="1024" step="32" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="pfSpecWin">投机草稿窗口 / 后缀长度</label>
+                    <div style="display:flex;gap:8px">
+                      <input class="input mono" type="number" id="pfSpecWin" min="0" max="16" title="spec 窗口" />
+                      <input class="input mono" type="number" id="pfSuffixDraft" min="0" max="8" title="suffix-draft" />
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="pfPoolWorkers">CPU 线程池 / 专家热交换</label>
+                    <div style="display:flex;gap:8px">
+                      <input class="input mono" type="number" id="pfPoolWorkers" min="4" max="32" title="pool-workers" />
+                      <input class="input mono" type="number" id="pfAdaptSwaps" min="0" max="16" title="adapt-swaps" />
+                    </div>
+                  </div>
+                </div>
+
+                <div id="igpuTuningSection" class="form-grid-2" style="display:none">
+                  <div class="field">
+                    <label class="field-label" for="pfDualGguf">双卡 .gguf 合体加速 (dual_gguf)</label>
+                    <select class="select" id="pfDualGguf">
+                      <option value="auto">自动双卡（检测到 RTX 50 系显卡坞默认双卡合体）</option>
+                      <option value="dual">强制双卡合体 (--dual-gguf)</option>
+                      <option value="igpu">仅核显独立运行</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="pfIgpuCtxPreset">上下文预设（35B 最高 1M）</label>
+                    <select class="select" id="pfIgpuCtxPreset">
+                      <option value="22048">22K (22048 · 便携默认)</option>
+                      <option value="32768">32K (32768)</option>
+                      <option value="65536">64K (65536)</option>
+                      <option value="131072">128K (131072)</option>
+                      <option value="262144">256K (262144)</option>
+                      <option value="393216">384K (393216)</option>
+                      <option value="524288">512K (524288)</option>
+                      <option value="786432">768K (786432)</option>
+                      <option value="1048576">1M (1048576)</option>
+                      <option value="">自定义</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="pfIgpuCtx">自定义最大上下文 (2K–1M)</label>
+                    <input class="input mono" type="number" id="pfIgpuCtx" min="2048" max="1048576" step="1" value="22048" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="pfIgpuChunk">GGUF Prefill 分块 (512–8192)</label>
+                    <input class="input mono" type="number" id="pfIgpuChunk" min="512" max="8192" step="512" value="4096" />
+                  </div>
+                  <div class="field" style="grid-column:1 / -1">
+                    <label class="field-label" for="pfIgpuMtpMode">投机草稿加速档位 (DFlash2 / MTP)</label>
+                    <select class="select" id="pfIgpuMtpMode">
+                      <option value="auto">auto · 智能自适应（推荐）</option>
+                      <option value="dflash2">dflash2 · 8词并行草稿 (T=8)</option>
+                      <option value="mtp">mtp · MTP3 均衡</option>
+                      <option value="off">off · 关闭仅 T=1</option>
+                      <option value="1">1 · T=2 保守</option>
+                      <option value="2">2 · T=3 均衡</option>
+                      <option value="3">3 · T=4 激进</option>
+                      <option value="4">4 · T=5 极速</option>
+                    </select>
+                  </div>
+                  <div class="field" style="grid-column:1 / -1">
+                    <label class="field-label" for="pfVisionResTier">视觉编码分辨率档位 (HIP / Basalt 原生)</label>
+                    <select class="select" id="pfVisionResTier">
+                      <option value="low">low · 384px（极速省显存）</option>
+                      <option value="std">std · 768px（标准高分 OCR · 推荐）</option>
+                      <option value="high">high · 1024px（超清代码/表格识别）</option>
+                    </select>
+                  </div>
+                  <div class="igpu-toggles" style="grid-column:1 / -1">
+                    <label class="toggle-label">
+                      <input type="checkbox" class="toggle-switch" id="pfDiskKvCache" checked />
+                      <span>跨重启硬盘 KV 缓存 (<span id="kvCacheSizeLabel" class="mono">0 MB</span>)</span>
+                    </label>
+                    <button type="button" class="btn btn-xs" id="btnClearDiskKvCache">清空硬盘 KV 缓存</button>
+                    <label class="toggle-label">
+                      <input type="checkbox" class="toggle-switch" id="pfSpecDecode" checked />
+                      <span>MTP 投机解码加速</span>
+                    </label>
+                    <label class="toggle-label">
+                      <input type="checkbox" class="toggle-switch" id="pfIgpuPromptLookup" />
+                      <span>CPU 后缀查找草稿加速</span>
+                    </label>
+                    <label class="toggle-label">
+                      <input type="checkbox" class="toggle-switch" id="pfIgpuDraftGraph" />
+                      <span>草稿 hipGraph 加速</span>
+                    </label>
+                    <label class="toggle-label">
+                      <input type="checkbox" class="toggle-switch" id="pfIgpuFastCache" />
+                      <span>快速指纹秒开缓存</span>
+                    </label>
+                  </div>
+                  <details style="grid-column:1 / -1;margin-top:4px;padding:8px 10px;border:1px solid var(--border-subtle);border-radius:8px;background:var(--bg-subtle,transparent)">
+                    <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--text-secondary)">高级：控制向量 (CVEC) · 支持 .gguf / .hgn 格式</summary>
+                    <div class="form-grid-2" style="margin-top:8px">
+                      <div class="field" style="grid-column:1 / -1">
+                        <label class="field-label" for="pfCvecPath">控制向量文件路径 (QWENOX_CVEC · 留空关闭)</label>
+                        <input class="input mono" type="text" id="pfCvecPath" placeholder="可选 .gguf 控制向量文件路径，留空即关闭" />
+                      </div>
+                      <div class="field">
+                        <label class="field-label" for="pfCvecMode">作用模式 (QWENOX_CVEC_MODE)</label>
+                        <select class="select" id="pfCvecMode">
+                          <option value="project">project · 投影消除（默认）</option>
+                          <option value="add">add · 方向叠加</option>
+                        </select>
+                      </div>
+                      <div class="field">
+                        <label class="field-label" for="pfCvecScale">强度系数 (0.05–10.0)</label>
+                        <input class="input mono" type="number" id="pfCvecScale" min="0.05" max="10" step="0.05" value="1.0" />
+                      </div>
+                      <div class="field" style="grid-column:1 / -1">
+                        <label class="field-label" for="pfCvecLayers">生效层区间 (QWENOX_CVEC_LAYERS · 可选)</label>
+                        <input class="input mono" type="text" id="pfCvecLayers" placeholder="留空使用引擎默认，如 4 44" />
+                      </div>
+                    </div>
+                  </details>
+                </div>
+                <div class="form-grid-2" style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border-subtle)">
+                  <div class="field">
+                    <label class="field-label" for="pfThinkMaxCb">思考防死循环代码块上限 (0=关)</label>
+                    <input class="input mono" type="number" id="pfThinkMaxCb" min="0" max="64" step="1" value="6" />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="pfMaxConc">并发推理槽位 (max_running 1–4)</label>
+                    <input class="input mono" type="number" id="pfMaxConc" min="1" max="4" step="1" value="1" />
+                  </div>
+                </div>
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:4px;border-top:1px solid var(--border-subtle)">
+                  <span class="field-hint">可将当前对话页的全部 13 项采样参数保存到本方案默认设置（切换方案时自动恢复）。</span>
+                  <button type="button" class="btn btn-xs" id="btnSaveSamplingToProfile">保存当前采样到方案</button>
+                </div>
+              </div>
+
+              <!-- Subtab 3: 本机与服务 -->
+              <div class="subtab-pane" id="subtab-local">
+                <div class="form-grid-2">
+                  <div class="field">
+                    <span class="field-label">本地监听地址</span>
+                    <input class="input mono" value="http://127.0.0.1:18098" readonly />
+                    <span class="field-hint">严格锁定 127.0.0.1 本机回环，禁止公网自动暴露。</span>
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="prefAutoStop">空闲自动停止服务（分钟，0=关闭）</label>
+                    <input class="input mono" type="number" id="prefAutoStop" min="0" max="10080" />
+                    <span class="field-hint">空闲超过设定时长后自动卸载模型释放显存与内存。</span>
+                  </div>
+                </div>
+
+                <div class="field">
+                  <label class="field-label" for="prefCloseBehavior">点击窗口右上角「×」关闭按钮时</label>
+                  <select class="select" id="prefCloseBehavior">
+                    <option value="ask">每次关闭时询问我（推荐·弹窗可勾选记住）</option>
+                    <option value="tray">最小化到系统托盘，模型常驻后台不卸载</option>
+                    <option value="exit">停止服务并彻底退出，立即释放全部显存</option>
+                  </select>
+                </div>
+
+                <div style="display:flex;flex-direction:column;gap:10px;padding-top:4px">
+                  <label class="toggle-label">
+                    <input type="checkbox" class="toggle-switch" id="prefStartOnLaunch" />
+                    <span>打开 MaxNova 时自动加载当前激活方案（默认关闭，手动启动）</span>
+                  </label>
+                </div>
+              </div>
+
+              <!-- Subtab 4: 运行日志 -->
+              <div class="subtab-pane" id="subtab-logs" style="height:100%">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+                  <div class="pill-group">
+                    <button type="button" class="pill-opt active" data-logsrc="all">全部日志</button>
+                    <button type="button" class="pill-opt" data-logsrc="server">服务事件</button>
+                    <button type="button" class="pill-opt" data-logsrc="engine">引擎 stderr</button>
+                  </div>
+                  <div style="display:flex;gap:6px">
+                    <button type="button" class="btn btn-xs" id="btnRefreshLogs">刷新</button>
+                    <button type="button" class="btn btn-xs" id="btnCopyLogs">复制</button>
+                  </div>
+                </div>
+                <pre class="log-box scroll-y" id="logOutput">正在等待日志…</pre>
+              </div>
+            </div>
+
+            <!-- MaxNova v5.0 融合引擎模式与真实遥测栏 -->
+            <div class="card v5-fusion-bar" id="v5FusionBar" style="margin-bottom:10px;padding:10px 12px;display:flex;flex-wrap:wrap;align-items:center;gap:12px;">
+              <div style="display:flex;align-items:center;gap:8px;">
+                <span class="field-hint" style="font-weight:600;">运行模式</span>
+                <select id="v5ModeSelect" class="input input-sm" style="min-width:190px;">
+                  <option value="auto">自动模式（推荐）</option>
+                  <option value="exact_lowmem">原精度省内存模式</option>
+                  <option value="turbo">极速模式（非逐位无损）</option>
+                </select>
+              </div>
+              <span class="v4-badge" id="v5HwHint">纯核显模式 · 未连接显卡坞，明日插坞可一键验收</span>
+              <span class="field-hint mono" id="v5EngineBackend">引擎: 不可用</span>
+              <span class="field-hint mono" id="v5KvPagedMib">分页KV: 不可用</span>
+              <span class="field-hint mono" id="v5ParallelSlots">并发槽: 不可用</span>
+              <span class="field-hint mono" id="v5DraftAccept">草稿接受率: 不可用</span>
+              <span class="field-hint mono" id="v5CacheHit">缓存命中: 不可用</span>
+              <span class="field-hint mono" id="v5PrefillProg">预填进度: 不可用</span>
+            </div>
+
+            <!-- Qwenox-style Budget & Save Footer -->
+            <div class="budget-bar">
+              <span class="field-hint" id="draftStateText">✓ 所有修改已保存</span>
+              <span class="budget-pill" id="budgetEstimate">硬件显存/内存预算计算中…</span>
+              <div class="budget-actions">
+                <button type="button" class="btn btn-xs" id="btnRevertDraft">撤销</button>
+                <button type="button" class="btn btn-xs" id="btnSaveAsProfile">另存为新方案</button>
+                <button type="button" class="btn btn-xs btn-primary" id="btnSaveProfile">保存</button>
+                <button type="button" class="btn btn-xs btn-primary" id="btnSaveAndApply">保存并重启生效</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW 3: 内置对话 ==================== -->
+      <section class="view" id="view-chat">
+        <div class="chat-layout" id="chatLayout">
+          <aside class="bento-card chat-sidebar">
+            <button type="button" class="btn btn-sm btn-primary" id="btnNewChat">＋ 新对话</button>
+            <div class="rail-list scroll-y" id="convList"></div>
+            <button type="button" class="btn btn-xs btn-danger" id="btnClearConvs">清空全部会话</button>
+          </aside>
+
+          <div class="bento-card chat-main">
+            <div class="chat-head">
+              <div style="display:flex;align-items:center;gap:8px;min-width:0">
+                <span class="section-title" style="white-space:nowrap"><span class="card-bar"></span><span id="chatModelTitle">MaxNova 对话</span></span>
+                <span class="field-hint mono" id="chatCtxTag">CTX 256K</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px">
+                <button type="button" class="btn btn-xs" id="btnToggleChatParams">采样参数</button>
+                <button type="button" class="btn btn-xs" id="btnExportChatMd">导出 MD</button>
+              </div>
+            </div>
+
+            <!-- Synchronized Single-Turn Live KPI Strip (Never mixes stale Turn N-1!) -->
+            <div class="chat-kpi-strip">
+              <div class="ckpi"><div class="ckpi-l">预填充 PP</div><div class="ckpi-v" id="ckPP">—</div></div>
+              <div class="ckpi"><div class="ckpi-l">生成 TG</div><div class="ckpi-v accent" id="ckTG">—</div></div>
+              <div class="ckpi"><div class="ckpi-l">首字 TTFT</div><div class="ckpi-v" id="ckTTFT">—</div></div>
+              <div class="ckpi"><div class="ckpi-l">KV 缓存复用</div><div class="ckpi-v" id="ckKV">—</div></div>
+              <div class="ckpi"><div class="ckpi-l">草稿接受率</div><div class="ckpi-v" id="ckDraft">—</div></div>
+              <div class="ckpi"><div class="ckpi-l">专家热命中</div><div class="ckpi-v" id="ckExp">—</div></div>
+            </div>
+
+            <div class="chat-messages scroll-y" id="chatMessages"></div>
+
+            <div class="chat-composer">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                <div class="pill-group">
+                  <button type="button" class="pill-opt" data-preset="greedy">精准贪心</button>
+                  <button type="button" class="pill-opt active" data-preset="balanced">均衡对话</button>
+                  <button type="button" class="pill-opt" data-preset="code">代码严谨</button>
+                  <button type="button" class="pill-opt" data-preset="creative">创意发散</button>
+                </div>
+                <label class="toggle-label">
+                  <input type="checkbox" class="toggle-switch" id="chkExpandThink" />
+                  <span>默认展开思考</span>
+                </label>
+              </div>
+              <div class="img-preview-strip" id="chatImgPreviews"></div>
+              <div class="composer-row">
+                <input type="file" id="chatImgFile" accept="image/*" multiple hidden />
+                <button type="button" class="btn img-attach-btn" id="btnChatAttachImg" title="上传图片（支持拖拽入框或 Ctrl+V 粘贴截图）">图片</button>
+                <textarea class="composer-input" id="chatInput" rows="1" placeholder="输入问题或拖拽/粘贴图片…（Enter 发送，Shift+Enter 换行，Esc 停止）"></textarea>
+                <button type="button" class="btn btn-danger" id="btnChatStop" style="display:none;height:40px">停止</button>
+                <button type="button" class="btn btn-primary" id="btnChatSend" style="height:40px;padding:0 18px">发送</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Collapsible Sampling Params Drawer -->
+          <aside class="bento-card chat-params scroll-y">
+            <div class="section-head" style="margin-bottom:2px">
+              <span class="section-title"><span class="card-bar"></span>推理采样</span>
+              <button type="button" class="btn btn-xs btn-ghost" id="btnCloseChatParams">✕</button>
+            </div>
+            <div class="field">
+              <div class="field-label"><span>最大生成 (max_tokens)</span><span class="mono" id="valMaxTok">16384</span></div>
+              <input type="range" id="rngMaxTok" min="128" max="32768" step="128" value="16384" />
+            </div>
+            <div class="field">
+              <div class="field-label"><span>温度 (temperature)</span><span class="mono" id="valTemp">0.7</span></div>
+              <input type="range" id="rngTemp" min="0" max="1.6" step="0.05" value="0.7" />
+            </div>
+            <div class="field">
+              <div class="field-label"><span>Top-P</span><span class="mono" id="valTopP">0.95</span></div>
+              <input type="range" id="rngTopP" min="0.1" max="1.0" step="0.01" value="0.95" />
+            </div>
+            <div class="field">
+              <div class="field-label"><span>Top-K (0=关)</span><span class="mono" id="valTopK">20</span></div>
+              <input type="range" id="rngTopK" min="0" max="120" step="5" value="20" />
+            </div>
+            <div class="field">
+              <div class="field-label"><span>Min-P</span><span class="mono" id="valMinP">0</span></div>
+              <input type="range" id="rngMinP" min="0" max="0.5" step="0.01" value="0" />
+            </div>
+            <div class="field">
+              <div class="field-label"><span>重复惩罚</span><span class="mono" id="valRep">1.0</span></div>
+              <input type="range" id="rngRep" min="1.0" max="1.5" step="0.01" value="1.0" />
+            </div>
+            <details class="adv-sampling-box">
+              <summary><span>进阶采样（7 项）</span><span>▾</span></summary>
+              <div class="adv-sampling-body">
+                <div class="field">
+                  <div class="field-label"><span>频率惩罚</span><span class="mono" id="valFreqPen">0</span></div>
+                  <input type="range" id="rngFreqPen" min="0" max="2.0" step="0.05" value="0" />
+                </div>
+                <div class="field">
+                  <div class="field-label"><span>存在惩罚</span><span class="mono" id="valPresPen">0</span></div>
+                  <input type="range" id="rngPresPen" min="0" max="2.0" step="0.05" value="0" />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="inpPenLastN">惩罚窗口 (penalty_last_n)</label>
+                  <input class="input mono" type="number" id="inpPenLastN" min="0" max="2048" value="64" />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="inpSeed">随机种子 (-1=随机)</label>
+                  <input class="input mono" type="number" id="inpSeed" min="-1" step="1" value="-1" />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="inpStopWords">停止词（逗号或换行分隔）</label>
+                  <textarea class="input mono" id="inpStopWords" rows="2" placeholder="例如：</s>, ###"></textarea>
+                </div>
+                <div class="field">
+                  <label class="field-label" for="selScriptFilter">防跨语种串字</label>
+                  <select class="select" id="selScriptFilter">
+                    <option value="off">关闭（原分布无损）</option>
+                    <option value="auto">自动防护</option>
+                    <option value="ban-cjk">禁用中文字符</option>
+                    <option value="ban-latin">禁用拉丁字母</option>
+                  </select>
+                </div>
+                <label class="toggle-label">
+                  <input type="checkbox" class="toggle-switch" id="chkRelaxedDraft" />
+                  <span>宽松草稿加速 (relaxed_drafting)</span>
+                </label>
+              </div>
+            </details>
+          </aside>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW 4: 运行记录与压测 ==================== -->
+      <section class="view" id="view-history">
+        <div class="hist-summary">
+          <div class="bento-card metric-tile" style="padding:12px 14px">
+            <div class="metric-top"><span>累计推理次数</span></div>
+            <div class="metric-val num" id="hsCount">0</div>
+          </div>
+          <div class="bento-card metric-tile" style="padding:12px 14px">
+            <div class="metric-top"><span>峰值预填充 PP</span></div>
+            <div class="metric-val num" style="color:var(--chart-pp)" id="hsPeakPP">—</div>
+          </div>
+          <div class="bento-card metric-tile" style="padding:12px 14px">
+            <div class="metric-top"><span>峰值解码 TG</span></div>
+            <div class="metric-val num" style="color:var(--chart-dec)" id="hsPeakTG">—</div>
+          </div>
+          <div class="bento-card metric-tile" style="padding:12px 14px">
+            <div class="metric-top"><span>平均 KV 复用率</span></div>
+            <div class="metric-val num" id="hsAvgKv">—</div>
+          </div>
+        </div>
+
+        <div class="bento-card hist-table-wrap">
+          <div class="section-head" style="margin-bottom:0">
+            <span class="section-title"><span class="card-bar"></span>最近运行记录（实时实测，非模拟）</span>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button type="button" class="btn btn-xs btn-primary" id="btnRunQuickBench">一键实测（多轮 KV + 4K 预填）</button>
+              <button type="button" class="btn btn-xs" id="btnExportCsv">导出 CSV</button>
+              <button type="button" class="btn btn-xs btn-danger" id="btnClearHist">清空全部</button>
+            </div>
+          </div>
+          <div class="scroll-y" style="flex:1;min-height:0">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>引擎</th>
+                  <th>输入 / 复用</th>
+                  <th>输出</th>
+                  <th>预填 PP</th>
+                  <th>解码 TG</th>
+                  <th>首字 TTFT</th>
+                  <th>草稿接受</th>
+                  <th>专家热命中</th>
+                </tr>
+              </thead>
+              <tbody id="histTbody">
+                <tr><td colspan="9" style="text-align:center;color:var(--text-3);padding:26px">暂无运行记录</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- FOOTER BAR -->
+    <footer class="footer-bar">
+      <div class="footer-group">
+        <span data-compat="MaxNova v4.2">MaxNova v5.0</span>
+        <span>·</span>
+        <span id="footEngine">本地推理就绪</span>
+      </div>
+      <div class="footer-group">
+        <span>缩放</span>
+        <button type="button" class="footer-link" id="btnZoomOut">−</button>
+        <span class="mono" id="footZoom">100%</span>
+        <button type="button" class="footer-link" id="btnZoomIn">+</button>
+        <button type="button" class="footer-link" id="btnZoomReset">还原</button>
+      </div>
+      <div class="footer-group">
+        <span class="mono">127.0.0.1:18098</span>
+        <span>·</span>
+        <span>本地推理引擎</span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- ==================== NATIVE <dialog> MODALS ==================== -->
+
+  <!-- 1. 外观中心 (MaxTool Style) -->
+  <dialog class="mn-dialog" id="dlgAppearance" closedby="any" aria-labelledby="dlgAppTitle">
+    <div class="dlg-head">
+      <h1 class="dlg-title" id="dlgAppTitle"><span class="card-bar"></span>外观与视觉风格</h1>
+      <button type="button" class="btn btn-xs btn-ghost" data-close-dlg>✕</button>
+    </div>
+    <div class="dlg-body">
+      <div class="field">
+        <span class="field-label">主题配色（默认对齐您本机 MaxTool 翡翠战术）</span>
+        <div class="theme-grid" id="themeGrid"></div>
+      </div>
+      <div class="form-grid-2">
+        <div class="field">
+          <span class="field-label">卡片与按钮风格</span>
+          <div class="pill-group" id="cardStylePills">
+            <button type="button" class="pill-opt" data-cstyle="capsule">胶囊流光</button>
+            <button type="button" class="pill-opt" data-cstyle="bento">圆角 Bento</button>
+            <button type="button" class="pill-opt" data-cstyle="tactical">战术方角</button>
+          </div>
+        </div>
+        <div class="field">
+          <span class="field-label">背景氛围</span>
+          <div class="pill-group" id="bgMoodPills">
+            <button type="button" class="pill-opt" data-mood="tactical-glow">极光微雾</button>
+            <button type="button" class="pill-opt" data-mood="grid">战术网格</button>
+            <button type="button" class="pill-opt" data-mood="pure">纯净深邃</button>
+          </div>
+        </div>
+      </div>
+      <div class="field">
+        <div class="field-label"><span>卡片磨砂不透明度</span><span class="mono" id="valOpacity">72%</span></div>
+        <div class="range-row">
+          <input type="range" id="rngOpacity" min="48" max="95" step="1" value="72" />
+        </div>
+      </div>
+    </div>
+    <div class="dlg-foot">
+      <button type="button" class="btn btn-sm" id="btnResetAppearance">恢复 MaxTool 默认</button>
+      <button type="button" class="btn btn-sm btn-primary" data-close-dlg>完成</button>
+    </div>
+  </dialog>
+
+  <!-- 2. 上下文快选 -->
+  <dialog class="mn-dialog" id="dlgCtxQuick" closedby="any" aria-labelledby="dlgCtxTitle" style="max-width:440px">
+    <div class="dlg-head">
+      <h1 class="dlg-title" id="dlgCtxTitle"><span class="card-bar"></span>切换上下文长度</h1>
+      <button type="button" class="btn btn-xs btn-ghost" data-close-dlg>✕</button>
+    </div>
+    <div class="dlg-body">
+      <span class="field-hint">使用 nvfp4 + 32K 显存驻留或 1M 分页 KV 时，增大上下文仅按需挂载统一内存页，几乎不额外消耗独显显存。</span>
+      <div class="ctx-menu-grid" id="ctxQuickGrid"></div>
+    </div>
+    <div class="dlg-foot">
+      <button type="button" class="btn btn-sm" data-close-dlg>取消</button>
+    </div>
+  </dialog>
+
+  <!-- 3. 切换模型 -->
+  <dialog class="mn-dialog" id="dlgSwitchModel" closedby="any" aria-labelledby="dlgModelTitle">
+    <div class="dlg-head">
+      <h1 class="dlg-title" id="dlgModelTitle"><span class="card-bar"></span>切换本地模型</h1>
+      <button type="button" class="btn btn-xs btn-ghost" data-close-dlg>✕</button>
+    </div>
+    <div class="dlg-body">
+      <span class="field-hint">只读扫描本机 .basalt 与 35B 分片 .gguf 模型；选择后会自动匹配对应双擎或纯核显引擎。</span>
+      <div class="rail-list scroll-y" id="modalModelList" style="max-height:320px"></div>
+    </div>
+    <div class="dlg-foot">
+      <button type="button" class="btn btn-sm" id="btnModalRescan">重新扫描</button>
+      <button type="button" class="btn btn-sm" data-close-dlg>取消</button>
+      <button type="button" class="btn btn-sm btn-primary" id="btnModalLoadModel">加载所选模型</button>
+    </div>
+  </dialog>
+
+  <!-- 4. 双擎 / 显卡配置 -->
+  <dialog class="mn-dialog" id="dlgDualGpu" closedby="any" aria-labelledby="dlgGpuTitle">
+    <div class="dlg-head">
+      <h1 class="dlg-title" id="dlgGpuTitle"><span class="card-bar"></span>显卡与调度配置</h1>
+      <button type="button" class="btn btn-xs btn-ghost" data-close-dlg>✕</button>
+    </div>
+    <div class="dlg-body">
+      <div class="gpu-card">
+        <div>
+          <strong id="dlgGpu0Name">外接 NVIDIA 独显 (eGPU)</strong>
+          <div class="field-hint" id="dlgGpu0Meta">检测中…</div>
+        </div>
+        <span class="mode-tag" id="dlgGpu0Role">主算力卡</span>
+      </div>
+      <div class="gpu-card">
+        <div>
+          <strong id="dlgGpu1Name">AMD Radeon 核显 (gfx1151 · 统一内存)</strong>
+          <div class="field-hint" id="dlgGpu1Meta">AMD HIP 原生加速 · 支持独立推理与双卡协算</div>
+        </div>
+        <span class="mode-tag" id="dlgGpu1Role">协算副卡</span>
+      </div>
+      <div class="field">
+        <span class="field-label">运行引擎模式</span>
+        <div class="arch-grid">
+          <button type="button" class="arch-card" id="dlgPickEgpu">
+            <strong>独显 + 核显协同 (.basalt)</strong>
+            <span>NVIDIA 独显主卡 + AMD 核显协算 · 自动切换预填/解码相位</span>
+          </button>
+          <button type="button" class="arch-card" id="dlgPickDualGguf">
+            <strong>双卡合体 (.gguf)</strong>
+            <span>NVIDIA RTX 50 系独显 + AMD 核显双卡协同运行 GGUF（需显存 ≥1536 MiB）</span>
+          </button>
+          <button type="button" class="arch-card" id="dlgPickIgpu">
+            <strong>纯核显独立运行 (.gguf)</strong>
+            <span>零独显占用 · 脱离显卡坞也能独立满速运行 35B GGUF</span>
+          </button>
+        </div>
+      </div>
+      <div class="field" id="dlgPhaseWrap">
+        <label class="field-label" for="dlgPhaseMode">相位调度策略</label>
+        <select class="select" id="dlgPhaseMode">
+          <option value="auto">自动相位切换（推荐 · 综合最强）</option>
+          <option value="mall2">解码优先 (mall2)</option>
+          <option value="single_overlap">预填优先 (overlap)</option>
+        </select>
+      </div>
+    </div>
+    <div class="dlg-foot">
+      <button type="button" class="btn btn-sm" data-close-dlg>取消</button>
+      <button type="button" class="btn btn-sm btn-primary" id="btnApplyDualGpu">保存并切换</button>
+    </div>
+  </dialog>
+
+  <!-- 5. Agent 配置 (Basalt 图三同款 + 真·一键接入) -->
+  <dialog class="mn-dialog" id="dlgAgent" closedby="any" aria-labelledby="dlgAgentTitle" style="max-width:560px">
+    <div class="dlg-head">
+      <h1 class="dlg-title" id="dlgAgentTitle"><span class="card-bar"></span>Agent 配置</h1>
+      <button type="button" class="btn btn-xs btn-ghost" data-close-dlg>✕</button>
+    </div>
+    <div class="dlg-body">
+      <div class="agent-sub">OpenAI Compatible · 本机 MaxNova 服务</div>
+
+      <div class="agent-info-card">
+        <div class="agent-row">
+          <span class="agent-row-lbl">接口地址</span>
+          <span class="agent-row-val" id="agUrl">http://127.0.0.1:18098/v1</span>
+          <button type="button" class="btn btn-sm" data-copy-text="agUrl">复制</button>
+        </div>
+        <div class="agent-row">
+          <span class="agent-row-lbl">API Key</span>
+          <span class="agent-row-val" id="agKey">local</span>
+          <button type="button" class="btn btn-sm" data-copy-text="agKey">复制</button>
+        </div>
+        <div class="agent-row">
+          <span class="agent-row-lbl">当前模型</span>
+          <span class="agent-row-val" id="agModel">MaxNova</span>
+          <button type="button" class="btn btn-sm" data-copy-text="agModel">复制</button>
+        </div>
+      </div>
+
+      <div class="agent-section-label">一键接入</div>
+
+      <div class="agent-grid">
+        <div class="agent-card">
+          <div class="agent-card-top">
+            <span class="agent-card-name">DeepSeek Harness</span>
+            <span class="agent-status" id="agDshStatus">检测中…</span>
+          </div>
+          <div class="agent-card-btns">
+            <button type="button" class="btn btn-primary" id="btnAgDshInstall">一键配置</button>
+            <button type="button" class="btn" id="btnAgDshRemove">取消接入</button>
+          </div>
+        </div>
+
+        <div class="agent-card">
+          <div class="agent-card-top">
+            <span class="agent-card-name">WorkBuddy</span>
+            <span class="agent-status" id="agWbStatus">检测中…</span>
+          </div>
+          <div class="agent-card-btns">
+            <button type="button" class="btn btn-primary" id="btnAgWbInstall">一键配置</button>
+            <button type="button" class="btn" id="btnAgWbRemove">取消接入</button>
+          </div>
+        </div>
+      </div>
+
+      <span class="field-hint">API Key 填 local 即可；一键配置会先自动备份原文件，取消接入仅移除 MaxNova 配置，不动其他模型。</span>
+    </div>
+    <div class="dlg-foot">
+      <button type="button" class="btn btn-sm" data-close-dlg>关闭</button>
+    </div>
+  </dialog>
+
+  <!-- 6. 空闲自动停止设置 -->
+  <dialog class="mn-dialog" id="dlgAutoStop" closedby="any" aria-labelledby="dlgAutoStopTitle" style="max-width:440px">
+    <div class="dlg-head">
+      <h1 class="dlg-title" id="dlgAutoStopTitle"><span class="card-bar"></span>空闲自动停止服务</h1>
+      <button type="button" class="btn btn-xs btn-ghost" data-close-dlg>✕</button>
+    </div>
+    <div class="dlg-body">
+      <span class="field-hint">无人调用时自动卸载模型以释放独显显存与主机内存，下次点击「启动服务」随时恢复。</span>
+      <div class="pill-group" id="autoStopPills">
+        <button type="button" class="pill-opt" data-mins="0">关闭</button>
+        <button type="button" class="pill-opt" data-mins="15">15 分钟</button>
+        <button type="button" class="pill-opt" data-mins="30">30 分钟</button>
+        <button type="button" class="pill-opt" data-mins="60">60 分钟</button>
+        <button type="button" class="pill-opt" data-mins="120">2 小时</button>
+      </div>
+      <div class="field">
+        <label class="field-label" for="inpAutoStopMins">自定义分钟数（0 = 不自动停止）</label>
+        <input class="input mono" type="number" id="inpAutoStopMins" min="0" max="10080" value="0" />
+      </div>
+    </div>
+    <div class="dlg-foot">
+      <button type="button" class="btn btn-sm" data-close-dlg>取消</button>
+      <button type="button" class="btn btn-sm btn-primary" id="btnSaveAutoStop">保存</button>
+    </div>
+  </dialog>
+
+  <!-- 7. 关闭窗口确认弹窗 (A2: 托盘常驻 vs 彻底退出 + 记住以后不再提示) -->
+  <dialog class="mn-dialog" id="dlgClosePrompt" aria-labelledby="dlgCloseTitle" style="max-width:470px">
+    <div class="dlg-head">
+      <h1 class="dlg-title" id="dlgCloseTitle"><span class="card-bar"></span>关闭 MaxNova</h1>
+      <button type="button" class="btn btn-xs btn-ghost" id="btnCloseCancelX">✕</button>
+    </div>
+    <div class="dlg-body">
+      <div style="font-size:13.5px;line-height:1.6">
+        本地推理服务仍在运行中，您希望如何处理？
+      </div>
+      <div style="display:flex;flex-direction:column;gap:8px">
+        <div class="gpu-card" id="cardCloseTray" role="button" tabindex="0" style="padding:10px 12px;cursor:pointer">
+          <div>
+            <strong>最小化到系统托盘（推荐）</strong>
+            <div class="field-hint">窗口收进右下角托盘，模型与 API 保持热驻留、不卸载显存；双击托盘图标随时呼出。</div>
+          </div>
+        </div>
+        <div class="gpu-card" id="cardCloseExit" role="button" tabindex="0" style="padding:10px 12px;cursor:pointer">
+          <div>
+            <strong>停止服务并彻底退出</strong>
+            <div class="field-hint">安全关闭引擎并立即释放全部显存与内存，确保零残留进程。</div>
+          </div>
+        </div>
+      </div>
+      <label class="toggle-label" style="margin-top:2px">
+        <input type="checkbox" class="toggle-switch" id="chkRememberClose" />
+        <span>记住我的选择，以后关闭主窗口直接执行、不再提示</span>
+      </label>
+      <span class="field-hint">随时可在「方案与调优 → 本机与服务」中改回每次询问。</span>
+    </div>
+    <div class="dlg-foot">
+      <button type="button" class="btn btn-sm" id="btnCloseCancel" autofocus>取消</button>
+      <button type="button" class="btn btn-sm btn-danger" id="btnCloseExit">停止并退出</button>
+      <button type="button" class="btn btn-sm btn-primary" id="btnCloseTray">收入托盘驻留</button>
+    </div>
+  </dialog>
+
+  <!-- 8. HTML / SVG 沙盒预览弹窗 -->
+  <dialog class="mn-dialog" id="dlgHtmlPreview" closedby="any" aria-labelledby="dlgHtmlPreviewTitle" style="max-width:min(92vw,1080px);width:92vw">
+    <div class="dlg-head">
+      <h1 class="dlg-title" id="dlgHtmlPreviewTitle"><span class="card-bar"></span>HTML / SVG 实时预览</h1>
+      <button type="button" class="btn btn-xs btn-ghost" data-close-dlg>✕</button>
+    </div>
+    <div class="dlg-body" style="padding:10px">
+      <iframe id="htmlPreviewFrame" sandbox="allow-scripts" style="width:100%;height:70vh;border:1px solid var(--border);border-radius:10px;background:#fff" title="HTML/SVG 预览"></iframe>
+    </div>
+    <div class="dlg-foot">
+      <button type="button" class="btn btn-sm" data-close-dlg>关闭</button>
+    </div>
+  </dialog>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="/stream_engine.js"></script>
+  <script src="/maxnova.js"></script>
+</body>
+</html>

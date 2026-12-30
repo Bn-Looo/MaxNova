@@ -1,0 +1,45 @@
+# Build outputs
+/target/
+**/target/
+/build/
+**/build/
+/obj/
+**/obj/
+/bin/
+**/bin/
+
+# Binaries & native libraries
+*.exe
+*.dll
+*.lib
+*.exp
+*.pdb
+*.obj
+*.o
+*.so
+*.dylib
+*.a
+
+# Model weights, caches & runtime artifacts (NEVER commit)
+*.gguf
+*.gguf_file
+*.basalt
+*.hgn
+*.safetensors
+*.bin
+*.kld
+*.prof
+*.mtecache
+*.kvsnap
+*.log
+
+# Local configs & OS noise
+maxnova_config.json
+service.conf
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
+node_modules/
+.vscode/
+.idea/

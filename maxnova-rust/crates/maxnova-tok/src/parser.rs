@@ -13,7 +13,9 @@ static CALL_SEQ: AtomicU64 = AtomicU64::new(1);
 static TOOL_CALL_TAG_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)<tool_call>\s*(.*?)\s*</tool_call>").unwrap());
 static TOOL_CALL_UNCLOSED_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)<tool_call>\s*(\{.*?\})\s*(?:</tool_call>|$)").unwrap());
+    LazyLock::new(|| Regex::new(r"(?s)<tool_call>\s*(\{.*?\}|<function\s*=.*?</function>)\s*(?:</tool_call>|$)").unwrap());
+static DANGLING_TOOL_TAG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)</?tool_call>").unwrap());
 static FENCED_JSON_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?is)```(?:json)?\s*(.*?)\s*```").unwrap());
 static XML_FN_RE: LazyLock<Regex> =
@@ -176,6 +178,11 @@ pub fn extract_tool_calls(text: &str) -> (String, Vec<ParsedToolCall>) {
                 }
             })
             .into_owned();
+    }
+
+    // Never leak dangling <tool_call> / </tool_call> tags into visible text after extraction.
+    if !calls.is_empty() && (cleaned.contains("<tool_call>") || cleaned.contains("</tool_call>")) {
+        cleaned = DANGLING_TOOL_TAG_RE.replace_all(&cleaned, "").into_owned();
     }
 
     if calls.is_empty() {
@@ -353,5 +360,221 @@ impl ThinkStreamSplitter {
         } else {
             vec![ThinkEvent::Content(rem)]
         }
+    }
+}
+
+/// Streaming event emitted by `ToolCallStreamFilter`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ToolStreamEvent {
+    Text(String),
+    ToolCall(ParsedToolCall),
+}
+
+/// Chunk-boundary-safe streaming filter for `<tool_call>...</tool_call>` blocks
+/// (supporting both Qwen4 XML `<function=...><parameter=...>...</parameter></function>`
+/// and JSON payloads). Guarantees partial `<tool_call>` / `</tool_call>` tags never
+/// leak into visible text across arbitrary token chunk boundaries.
+#[derive(Debug, Clone, Default)]
+pub struct ToolCallStreamFilter {
+    buf: String,
+    in_tool_call: bool,
+    emitted_calls: usize,
+}
+
+impl ToolCallStreamFilter {
+    const OPEN: &'static str = "<tool_call>";
+    const CLOSE: &'static str = "</tool_call>";
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn in_tool_call(&self) -> bool {
+        self.in_tool_call
+    }
+
+    pub fn emitted_calls(&self) -> usize {
+        self.emitted_calls
+    }
+
+    fn partial_suffix_len(s: &str, tag: &str) -> usize {
+        let max_k = s.len().min(tag.len().saturating_sub(1));
+        for k in (1..=max_k).rev() {
+            if s.is_char_boundary(s.len() - k) && s.ends_with(&tag[..k]) {
+                return k;
+            }
+        }
+        0
+    }
+
+    pub fn feed(&mut self, chunk: &str) -> Vec<ToolStreamEvent> {
+        if chunk.is_empty() {
+            return Vec::new();
+        }
+        self.buf.push_str(chunk);
+        let mut events = Vec::new();
+        while !self.buf.is_empty() {
+            if self.in_tool_call {
+                if let Some(close_idx) = self.buf.find(Self::CLOSE) {
+                    let full_end = close_idx + Self::CLOSE.len();
+                    let raw_block = format!("{}{}", Self::OPEN, &self.buf[..full_end]);
+                    self.buf.drain(..full_end);
+                    self.in_tool_call = false;
+                    let (cleaned, calls) = extract_tool_calls(&raw_block);
+                    if !calls.is_empty() {
+                        self.emitted_calls += calls.len();
+                        for tc in calls {
+                            events.push(ToolStreamEvent::ToolCall(tc));
+                        }
+                    } else if !cleaned.is_empty() {
+                        let stripped = DANGLING_TOOL_TAG_RE.replace_all(&cleaned, "").into_owned();
+                        if !stripped.trim().is_empty() {
+                            events.push(ToolStreamEvent::Text(stripped));
+                        }
+                    }
+                    continue;
+                }
+                // Wait for closing `</tool_call>` before emitting tool call payload.
+                // Guard against unbounded memory growth on runaway malformed output (256 KiB cap).
+                if self.buf.len() > 256 * 1024 {
+                    self.buf.clear();
+                    self.in_tool_call = false;
+                }
+                break;
+            } else {
+                if let Some(open_idx) = self.buf.find(Self::OPEN) {
+                    if open_idx > 0 {
+                        let text = DANGLING_TOOL_TAG_RE
+                            .replace_all(&self.buf[..open_idx], "")
+                            .into_owned();
+                        if !text.is_empty() {
+                            events.push(ToolStreamEvent::Text(text));
+                        }
+                    }
+                    self.buf.drain(..open_idx + Self::OPEN.len());
+                    self.in_tool_call = true;
+                    continue;
+                }
+                let keep_open = Self::partial_suffix_len(&self.buf, Self::OPEN);
+                let keep_close = Self::partial_suffix_len(&self.buf, Self::CLOSE);
+                let keep = keep_open.max(keep_close);
+                let emit_end = self.buf.len() - keep;
+                if emit_end > 0 {
+                    let slice = &self.buf[..emit_end];
+                    let text = DANGLING_TOOL_TAG_RE.replace_all(slice, "").into_owned();
+                    if !text.is_empty() {
+                        events.push(ToolStreamEvent::Text(text));
+                    }
+                    self.buf.drain(..emit_end);
+                }
+                break;
+            }
+        }
+        events
+    }
+
+    pub fn flush(&mut self) -> Vec<ToolStreamEvent> {
+        if self.buf.is_empty() {
+            return Vec::new();
+        }
+        let rem = std::mem::take(&mut self.buf);
+        if self.in_tool_call {
+            self.in_tool_call = false;
+            let raw_block = format!("{}{}", Self::OPEN, rem);
+            let (_, calls) = extract_tool_calls(&raw_block);
+            if !calls.is_empty() {
+                self.emitted_calls += calls.len();
+                return calls.into_iter().map(ToolStreamEvent::ToolCall).collect();
+            }
+            // Drop unclosed/truncated special tag block so raw XML never leaks into visible text.
+            Vec::new()
+        } else {
+            let text = DANGLING_TOOL_TAG_RE.replace_all(&rem, "").into_owned();
+            if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![ToolStreamEvent::Text(text)]
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_call_stream_filter_handles_split_qwen4_xml_tags() {
+        let mut f = ToolCallStreamFilter::new();
+        let chunks = [
+            "好的，我来查询 <to",
+            "ol_call>\n<func",
+            "tion=get_weather>\n<parameter=city>\n杭州\n</parameter>\n",
+            "</function>\n</to",
+            "ol_call> 和 ",
+            "<tool_call>\n{\"name\":\"get_time\",\"arguments\":{\"tz\":\"UTC+8\"}}\n</tool_call>",
+            "。",
+        ];
+        let mut text = String::new();
+        let mut calls = Vec::new();
+        for c in chunks {
+            for ev in f.feed(c) {
+                match ev {
+                    ToolStreamEvent::Text(s) => text.push_str(&s),
+                    ToolStreamEvent::ToolCall(tc) => calls.push(tc),
+                }
+            }
+        }
+        for ev in f.flush() {
+            match ev {
+                ToolStreamEvent::Text(s) => text.push_str(&s),
+                ToolStreamEvent::ToolCall(tc) => calls.push(tc),
+            }
+        }
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "get_weather");
+        assert_eq!(calls[0].arguments_value(), json!({"city": "杭州"}));
+        assert_eq!(calls[1].name, "get_time");
+        assert_eq!(calls[1].arguments_value(), json!({"tz": "UTC+8"}));
+        assert!(!text.contains("<tool_call>"));
+        assert!(!text.contains("</tool_call>"));
+        assert!(!text.contains("<function="));
+        assert!(text.contains("好的，我来查询"));
+        assert!(text.contains("和"));
+        assert!(text.contains("。"));
+    }
+
+    #[test]
+    fn tool_call_stream_filter_never_leaks_unclosed_tag_on_truncation() {
+        let mut f = ToolCallStreamFilter::new();
+        let mut text = String::new();
+        let mut calls = Vec::new();
+        for ev in f.feed("前置文本 <tool_call>\n<function=search>\n<parameter=q>未完结") {
+            match ev {
+                ToolStreamEvent::Text(s) => text.push_str(&s),
+                ToolStreamEvent::ToolCall(tc) => calls.push(tc),
+            }
+        }
+        for ev in f.flush() {
+            match ev {
+                ToolStreamEvent::Text(s) => text.push_str(&s),
+                ToolStreamEvent::ToolCall(tc) => calls.push(tc),
+            }
+        }
+        assert!(calls.is_empty());
+        assert_eq!(text, "前置文本 ");
+        assert!(!text.contains("<tool_call>"));
+        assert!(!text.contains("<function="));
+    }
+
+    #[test]
+    fn extract_tool_calls_parses_unclosed_qwen4_xml_and_strips_dangling_tags() {
+        let raw = "提示 <tool_call>\n<function=run_cmd>\n<parameter=cmd>\nls\n</parameter>\n</function>";
+        let (cleaned, calls) = extract_tool_calls(raw);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "run_cmd");
+        assert_eq!(calls[0].arguments_value(), json!({"cmd": "ls"}));
+        assert!(!cleaned.contains("<tool_call>"));
+        assert_eq!(cleaned, "提示");
     }
 }

@@ -438,10 +438,14 @@ pub fn discover_vision_binaries(base_dir: Option<&Path>) -> VisionBinaries {
     }
 
     for r in &roots {
+        bv_cands.push(r.join("engines").join("basalt-vision.exe"));
+        bv_cands.push(r.join("engines").join("bin").join("basalt-vision.exe"));
         bv_cands.push(r.join("bin").join("basalt-vision.exe"));
         bv_cands.push(r.join("basalt-vision.exe"));
         bv_cands.push(r.join("basalt-twin-lab").join("bin-twin").join("basalt-vision.exe"));
 
+        daemon_cands.push(r.join("engines").join("hip_vision_daemon.exe"));
+        daemon_cands.push(r.join("engines").join("bin").join("hip_vision_daemon.exe"));
         daemon_cands.push(r.join("bin").join("hip_vision_daemon.exe"));
         daemon_cands.push(r.join("hip_vision_daemon.exe"));
         daemon_cands.push(
@@ -452,6 +456,7 @@ pub fn discover_vision_binaries(base_dir: Option<&Path>) -> VisionBinaries {
                 .join("hip_vision_daemon.exe"),
         );
 
+        helper_cands.push(r.join("engines").join("vision_mmproj_helper.exe"));
         helper_cands.push(r.join("vision_mmproj_helper.exe"));
         helper_cands.push(r.join("bin").join("vision_mmproj_helper.exe"));
     }
@@ -461,6 +466,127 @@ pub fn discover_vision_binaries(base_dir: Option<&Path>) -> VisionBinaries {
         hip_vision_daemon_exe: find_first_existing(daemon_cands),
         vision_mmproj_helper_exe: find_first_existing(helper_cands),
     }
+}
+
+/// Per-model multimodal capability truth table (never fakes unsupported modalities).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelModalityCapabilities {
+    pub model_path: String,
+    pub model_format: String,
+    pub text_supported: bool,
+    pub image_supported: bool,
+    pub image_component: Option<String>,
+    pub image_missing_reason: Option<String>,
+    pub video_supported: bool,
+    pub video_missing_reason: Option<String>,
+    pub audio_supported: bool,
+    pub audio_missing_reason: Option<String>,
+}
+
+/// Inspect exact multimodal components available for a specific model and format.
+pub fn inspect_model_modalities(
+    model_path: &str,
+    model_format: &str,
+    base_dir: Option<&Path>,
+    extra_dirs: &[PathBuf],
+) -> ModelModalityCapabilities {
+    let fmt = model_format.trim().to_ascii_lowercase();
+    let bins = discover_vision_binaries(base_dir);
+    let (image_supported, image_component, image_missing_reason) = match fmt.as_str() {
+        "gguf" => {
+            if let Some(mm) = match_mmproj_for_model(model_path, extra_dirs) {
+                if bins.hip_vision_daemon_exe.is_some() || bins.vision_mmproj_helper_exe.is_some() {
+                    (true, Some(mm.path), None)
+                } else {
+                    (
+                        false,
+                        Some(mm.path),
+                        Some("已找到视觉投影文件 mmproj，但缺少视觉编码组件 (hip_vision_daemon.exe / vision_mmproj_helper.exe)".to_string()),
+                    )
+                }
+            } else {
+                (
+                    false,
+                    None,
+                    Some("当前 GGUF 模型缺少匹配的 mmproj 视觉投影文件，无法处理图片附件".to_string()),
+                )
+            }
+        }
+        "basalt" => {
+            if let Some(bv) = bins.basalt_vision_exe {
+                (true, Some(bv), None)
+            } else {
+                (
+                    false,
+                    None,
+                    Some("当前 Basalt 后端缺少 basalt-vision.exe 视觉编码组件，无法处理图片附件".to_string()),
+                )
+            }
+        }
+        "exl3" => (
+            false,
+            None,
+            Some("当前 EXL3 Crucible 后端仅支持纯文本推理，不支持图片附件".to_string()),
+        ),
+        _ => (
+            false,
+            None,
+            Some(format!("当前模型格式 ({fmt}) 未检测到可用的视觉编码组件，不支持图片附件")),
+        ),
+    };
+
+    ModelModalityCapabilities {
+        model_path: model_path.to_string(),
+        model_format: fmt,
+        text_supported: true,
+        image_supported,
+        image_component,
+        image_missing_reason,
+        video_supported: image_supported,
+        video_missing_reason: if image_supported {
+            None
+        } else {
+            Some("当前模型与后端缺少视觉编码组件，无法对视频关键帧进行视觉理解（请先加载带 mmproj 的视觉模型）".to_string())
+        },
+        audio_supported: crate::media_decode::probe_local_asr_recognizer().is_some(),
+        audio_missing_reason: if crate::media_decode::probe_local_asr_recognizer().is_some() {
+            None
+        } else {
+            Some("当前主机未检测到本地离线语音识别引擎 (Windows System.Speech)，不支持 input_audio/audio_url 附件".to_string())
+        },
+    }
+}
+
+/// Explicitly reject unsupported multimodal requests with actionable Chinese errors
+/// suitable for HTTP 400 responses. Never silently ignore media attachments.
+pub fn validate_request_modalities(
+    caps: &ModelModalityCapabilities,
+    has_image: bool,
+    has_video: bool,
+    has_audio: bool,
+) -> Result<()> {
+    if has_image && !caps.image_supported {
+        let reason = caps
+            .image_missing_reason
+            .as_deref()
+            .unwrap_or("当前模型缺少视觉编码组件，无法处理图片附件");
+        bail!("{reason}");
+    }
+    if has_video && !caps.video_supported {
+        let reason = caps
+            .video_missing_reason
+            .as_deref()
+            .unwrap_or("当前模型缺少视频编码组件，无法处理视频附件");
+        bail!("{reason}");
+    }
+    if has_audio && !caps.audio_supported {
+        let reason = caps
+            .audio_missing_reason
+            .as_deref()
+            .unwrap_or("当前模型缺少音频编码组件，无法处理音频附件");
+        bail!("{reason}");
+    }
+    Ok(())
 }
 
 /// Build the full `/api/vision/status` JSON payload matching `nova_vision.py::get_status()`.
@@ -529,4 +655,38 @@ pub fn build_vision_status_json(
         "cache_entries": cache_entries,
         "files": files,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modality_validation_honestly_rejects_missing_components() {
+        let caps = inspect_model_modalities("C:\\nonexistent\\model.exl3", "exl3", None, &[]);
+        assert!(caps.text_supported);
+        assert!(!caps.image_supported);
+        assert!(!caps.video_supported);
+        assert_eq!(caps.audio_supported, crate::media_decode::probe_local_asr_recognizer().is_some());
+
+        assert!(validate_request_modalities(&caps, false, false, false).is_ok());
+
+        let img_err = validate_request_modalities(&caps, true, false, false).unwrap_err().to_string();
+        assert!(img_err.contains("图片"));
+        assert!(img_err.contains("EXL3"));
+
+        let vid_err = validate_request_modalities(&caps, false, true, false).unwrap_err().to_string();
+        assert!(vid_err.contains("视频"));
+
+        let mut no_audio_caps = caps.clone();
+        no_audio_caps.audio_supported = false;
+        no_audio_caps.audio_missing_reason = Some("当前主机未检测到本地离线语音识别引擎，不支持音频附件".into());
+        let aud_err = validate_request_modalities(&no_audio_caps, false, false, true).unwrap_err().to_string();
+        assert!(aud_err.contains("音频"));
+
+        let gguf_caps = inspect_model_modalities("C:\\nonexistent\\qwen.gguf", "gguf", None, &[]);
+        assert!(!gguf_caps.image_supported);
+        assert!(!gguf_caps.video_supported);
+        assert!(gguf_caps.image_missing_reason.unwrap_or_default().contains("mmproj"));
+    }
 }

@@ -256,7 +256,7 @@ impl LogBuffer {
     }
 
     pub fn push(&self, msg: impl AsRef<str>) {
-        let ts = chrono::Local::now().format("%H:%M:%S").to_string();
+        let ts = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false);
         let line = format!("[{ts}] {}", msg.as_ref());
         let mut q = self.inner.lock();
         if q.len() >= self.max_len {
@@ -274,6 +274,20 @@ impl LogBuffer {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Timings {
+    /// Actual EngineManager request acceptance to first raw native token ID.
+    /// Not GPU kernel timing, not HTTP ingress/visible-text latency.
+    #[serde(default)]
+    pub ttft_model_ms:Option<f64>,
+    #[serde(default)]
+    pub ttft_worker_ms:Option<f64>,
+    #[serde(default)]
+    pub ttft_scope:Option<String>,
+    #[serde(default)]
+    pub queue_wait_ms:Option<f64>,
+    /// JGEN may buffer incomplete UTF-8 across native tokens; distinguish the
+    /// first valid delta from an unobserved first raw token.
+    #[serde(default)]
+    pub ttft_first_delta_ms:Option<f64>,
     pub prefill_ms: f64,
     pub net_read_ms: f64,
     pub prefill_tok_s: f64,
@@ -282,7 +296,7 @@ pub struct Timings {
     pub prompt_tokens: u64,
     pub prompt_read: u64,
     pub reused_tokens: u64,
-    pub kv_hit_pct: f64,
+    pub kv_hit_pct: Option<f64>,
     pub kv_tier: String,
     pub completion_tokens: u64,
     pub drafts_accepted: u64,
@@ -300,6 +314,66 @@ pub struct Timings {
 }
 
 impl Timings {
+    pub fn with_request_observation(mut self,accepted:std::time::Instant,dispatch:std::time::Instant,
+        raw_token:Option<std::time::Instant>,utf8_delta:Option<std::time::Instant>)->Self{
+        let ms=|later:std::time::Instant,earlier:std::time::Instant|later.checked_duration_since(earlier)
+            .map(|d|(d.as_secs_f64()*100000.0).round()/100.0);
+        self.queue_wait_ms=ms(dispatch,accepted);
+        if let Some(first)=raw_token.filter(|first|*first>=dispatch){
+            self.ttft_model_ms=ms(first,accepted);
+            self.ttft_worker_ms=ms(first,dispatch);
+            self.ttft_scope=Some("engine_manager_accept_to_owned_worker_raw_token".into());
+        }
+        if let Some(first)=utf8_delta.filter(|first|*first>=dispatch){
+            self.ttft_first_delta_ms=ms(first,accepted);
+            if self.ttft_scope.is_none(){self.ttft_scope=Some("engine_manager_accept_to_first_valid_native_utf8_delta".into());}
+        }
+        self
+    }
+
+    pub fn with_known_cached(mut self, cached: Option<u64>, prefill_ms: Option<f64>) -> Self {
+        let round2 = |v: f64| (v * 100.0).round() / 100.0;
+        let round1 = |v: f64| (v * 10.0).round() / 10.0;
+        match cached {
+            Some(c) => {
+                self.reused_tokens = c;
+                let read_n = self.prompt_tokens.saturating_sub(c);
+                self.prompt_read = read_n;
+                self.kv_hit_pct = if self.prompt_tokens > 0 {
+                    Some(round1(c as f64 * 100.0 / self.prompt_tokens as f64))
+                } else {
+                    None
+                };
+                if let Some(pf) = prefill_ms {
+                    self.prefill_ms = round2(pf);
+                }
+                let eff_pf_ms = if self.net_read_ms > 0.0 && read_n > 0 {
+                    self.net_read_ms
+                } else {
+                    self.prefill_ms
+                };
+                self.prefill_tok_s = if eff_pf_ms > 0.0 && read_n > 0 {
+                    round2(read_n as f64 * 1000.0 / eff_pf_ms)
+                } else {
+                    0.0
+                };
+            }
+            None => {
+                self.reused_tokens = 0;
+                self.prompt_read = 0;
+                self.kv_hit_pct = None;
+                if let Some(pf) = prefill_ms {
+                    self.prefill_ms = round2(pf);
+                } else {
+                    self.prefill_ms = 0.0;
+                }
+                self.prefill_tok_s = 0.0;
+                self.kv_tier = "none".into();
+            }
+        }
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn compute(
         prefill_ms: f64,
@@ -336,6 +410,7 @@ impl Timings {
         let round2 = |v: f64| (v * 100.0).round() / 100.0;
         let round1 = |v: f64| (v * 10.0).round() / 10.0;
         Self {
+            ttft_model_ms:None,ttft_worker_ms:None,ttft_scope:None,queue_wait_ms:None,ttft_first_delta_ms:None,
             prefill_ms: round2(prefill_ms),
             net_read_ms: round2(net_read_ms),
             prefill_tok_s: round2(pf_tps),
@@ -345,9 +420,9 @@ impl Timings {
             prompt_read: read_n,
             reused_tokens,
             kv_hit_pct: if prompt_tokens > 0 {
-                round1(reused_tokens as f64 * 100.0 / prompt_tokens as f64)
+                Some(round1(reused_tokens as f64 * 100.0 / prompt_tokens as f64))
             } else {
-                0.0
+                None
             },
             kv_tier: if kv_tier.is_empty() { "none".into() } else { kv_tier.into() },
             completion_tokens,
@@ -377,6 +452,10 @@ impl Timings {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryEntry {
+    #[serde(default)]
+    pub request_id:String,
+    #[serde(default)]
+    pub engine_generation:u64,
     pub ts: String,
     pub mode: String,
     pub model: String,
@@ -401,13 +480,14 @@ pub struct ActiveRequestState {
     pub request_id: String,
     pub phase: String,
     pub prompt_tokens: u64,
-    pub reused_tokens: u64,
-    pub kv_hit_pct: f64,
+    pub reused_tokens: Option<u64>,
+    pub kv_hit_pct: Option<f64>,
     pub prefill_read: u64,
     pub prefill_total: u64,
-    pub prefill_tok_s: f64,
+    pub prefill_tok_s: Option<f64>,
     pub emitted_tokens: u64,
     pub live_tg_tok_s: f64,
+    pub ttft_ms: Option<f64>,
     pub context_used: u64,
     pub elapsed_ms: f64,
 }
@@ -419,13 +499,14 @@ impl Default for ActiveRequestState {
             request_id: String::new(),
             phase: "idle".into(),
             prompt_tokens: 0,
-            reused_tokens: 0,
-            kv_hit_pct: 0.0,
+            reused_tokens: None,
+            kv_hit_pct: None,
             prefill_read: 0,
             prefill_total: 0,
-            prefill_tok_s: 0.0,
+            prefill_tok_s: None,
             emitted_tokens: 0,
             live_tg_tok_s: 0.0,
+            ttft_ms: None,
             context_used: 0,
             elapsed_ms: 0.0,
         }

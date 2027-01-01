@@ -1848,7 +1848,7 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "maxnova-core"
-version = "5.0.0"
+version = "6.2.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1867,7 +1867,7 @@ dependencies = [
 
 [[package]]
 name = "maxnova-desktop"
-version = "5.0.0"
+version = "6.2.0"
 dependencies = [
  "anyhow",
  "maxnova-core",
@@ -1884,7 +1884,7 @@ dependencies = [
 
 [[package]]
 name = "maxnova-server"
-version = "5.0.0"
+version = "6.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1898,6 +1898,8 @@ dependencies = [
  "parking_lot",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "subtle",
  "tokio",
  "tower",
  "tower-http 0.6.11",
@@ -1907,21 +1909,24 @@ dependencies = [
 
 [[package]]
 name = "maxnova-tok"
-version = "5.0.0"
+version = "6.2.0"
 dependencies = [
  "anyhow",
  "parking_lot",
  "regex",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "unicode-normalization-alignments",
 ]
 
 [[package]]
 name = "maxnova-vision"
-version = "5.0.0"
+version = "6.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "cc",
  "hex",
  "image",
  "parking_lot",
@@ -3061,6 +3066,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
+name = "subtle"
+version = "2.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
+
+[[package]]
 name = "swift-rs"
 version = "1.0.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3720,6 +3731,15 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-normalization-alignments"
+version = "0.1.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "43f613e4fa046e69818dd287fdc4bc78175ff20331479dab6e1b0f98d57062de"
+dependencies = [
+ "smallvec",
+]
 
 [[package]]
 name = "unicode-segmentation"

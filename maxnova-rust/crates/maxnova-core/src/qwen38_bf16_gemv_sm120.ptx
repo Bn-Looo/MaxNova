@@ -1,0 +1,125 @@
+// Original MaxNova CUDA device reference, not a production-dispatched kernel.
+// One full warp per BF16 row, 4 warps/CTA, contiguous 16-byte weight access
+// per active lane, FP32 FMA accumulator and warp reduction. Caller must
+// validate CUDA allocation ownership/shape/buffer extent and zero receipt
+// {completed_rows:u32, nonfinite_rows:u32}. This PTX never runs by itself.
+.version 8.7
+.target sm_120
+.address_size 64
+
+.visible .entry qwen38_bf16_gemv_v1(
+    .param .u64 p_weight,
+    .param .u64 p_input,
+    .param .u64 p_output,
+    .param .u64 p_receipt,
+    .param .u32 p_rows,
+    .param .u32 p_cols
+)
+.reqntid 128, 1, 1
+{
+    .reg .pred %p<6>;
+    .reg .b32 %r<48>;
+    .reg .b64 %rd<16>;
+    .reg .f32 %f<32>;
+    ld.param.u64 %rd0, [p_weight];
+    ld.param.u64 %rd1, [p_input];
+    ld.param.u64 %rd2, [p_output];
+    ld.param.u64 %rd3, [p_receipt];
+    ld.param.u32 %r0, [p_rows];
+    ld.param.u32 %r1, [p_cols];
+    mov.u32 %r2, %tid.x;
+    mov.u32 %r3, %ctaid.x;
+    shr.u32 %r4, %r2, 5;
+    and.b32 %r5, %r2, 31;
+    mad.lo.u32 %r6, %r3, 4, %r4;
+    // The row predicate is identical for all 32 lanes of each warp.
+    setp.ge.u32 %p0, %r6, %r0;
+    @%p0 bra.uni RETURN;
+    // Each full logical row must be a multiple of eight BF16. This is
+    // checked by the host; if a caller bypasses it, no receipt is issued.
+    and.b32 %r7, %r1, 7;
+    setp.ne.u32 %p1, %r7, 0;
+    @%p1 bra.uni RETURN;
+    setp.eq.u32 %p1, %r1, 0;
+    @%p1 bra.uni RETURN;
+    mul.wide.u32 %rd4, %r6, %r1;
+    shl.b64 %rd4, %rd4, 1;
+    add.u64 %rd4, %rd4, %rd0;
+    shl.b32 %r8, %r5, 3;
+    mov.f32 %f0, 0f00000000;
+LOOP:
+    setp.ge.u32 %p2, %r8, %r1;
+    @%p2 bra REDUCE;
+    mul.wide.u32 %rd5, %r8, 2;
+    add.u64 %rd5, %rd4, %rd5;
+    mul.wide.u32 %rd6, %r8, 4;
+    add.u64 %rd6, %rd1, %rd6;
+    ld.global.v4.b32 {%r10, %r11, %r12, %r13}, [%rd5];
+    ld.global.v4.f32 {%f1, %f2, %f3, %f4}, [%rd6];
+    ld.global.v4.f32 {%f5, %f6, %f7, %f8}, [%rd6+16];
+
+    shl.b32 %r14, %r10, 16;
+    and.b32 %r15, %r10, 0xffff0000;
+    mov.b32 %f9, %r14;
+    mov.b32 %f10, %r15;
+    fma.rn.f32 %f0, %f9, %f1, %f0;
+    fma.rn.f32 %f0, %f10, %f2, %f0;
+    shl.b32 %r14, %r11, 16;
+    and.b32 %r15, %r11, 0xffff0000;
+    mov.b32 %f9, %r14;
+    mov.b32 %f10, %r15;
+    fma.rn.f32 %f0, %f9, %f3, %f0;
+    fma.rn.f32 %f0, %f10, %f4, %f0;
+    shl.b32 %r14, %r12, 16;
+    and.b32 %r15, %r12, 0xffff0000;
+    mov.b32 %f9, %r14;
+    mov.b32 %f10, %r15;
+    fma.rn.f32 %f0, %f9, %f5, %f0;
+    fma.rn.f32 %f0, %f10, %f6, %f0;
+    shl.b32 %r14, %r13, 16;
+    and.b32 %r15, %r13, 0xffff0000;
+    mov.b32 %f9, %r14;
+    mov.b32 %f10, %r15;
+    fma.rn.f32 %f0, %f9, %f7, %f0;
+    fma.rn.f32 %f0, %f10, %f8, %f0;
+    add.u32 %r8, %r8, 256;
+    bra LOOP;
+REDUCE:
+    // All non-exited lanes reach this warp synchronization; no shuffle in
+    // the divergent tail loop. Full participation for every in-range row.
+    mov.b32 %r16, %f0;
+    shfl.sync.bfly.b32 %r17, %r16, 16, 31, 0xffffffff;
+    mov.b32 %f11, %r17;
+    add.rn.f32 %f0, %f0, %f11;
+    mov.b32 %r16, %f0;
+    shfl.sync.bfly.b32 %r17, %r16, 8, 31, 0xffffffff;
+    mov.b32 %f11, %r17;
+    add.rn.f32 %f0, %f0, %f11;
+    mov.b32 %r16, %f0;
+    shfl.sync.bfly.b32 %r17, %r16, 4, 31, 0xffffffff;
+    mov.b32 %f11, %r17;
+    add.rn.f32 %f0, %f0, %f11;
+    mov.b32 %r16, %f0;
+    shfl.sync.bfly.b32 %r17, %r16, 2, 31, 0xffffffff;
+    mov.b32 %f11, %r17;
+    add.rn.f32 %f0, %f0, %f11;
+    mov.b32 %r16, %f0;
+    shfl.sync.bfly.b32 %r17, %r16, 1, 31, 0xffffffff;
+    mov.b32 %f11, %r17;
+    add.rn.f32 %f0, %f0, %f11;
+    setp.ne.u32 %p3, %r5, 0;
+    @%p3 bra RETURN;
+    testp.finite.f32 %p4, %f0;
+    @!%p4 bra NONFINITE;
+    mul.wide.u32 %rd7, %r6, 4;
+    add.u64 %rd7, %rd7, %rd2;
+    st.global.f32 [%rd7], %f0;
+    // The device synchronization is still required before the host reads
+    // either receipt or output; this counter alone is not a completion fence.
+    atom.global.add.u32 %r18, [%rd3], 1;
+    bra RETURN;
+NONFINITE:
+    atom.global.add.u32 %r19, [%rd3+4], 1;
+RETURN:
+    ret;
+}

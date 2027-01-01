@@ -30,7 +30,7 @@ where
 
     let mut builder = TrayIconBuilder::with_id("maxnova-tray")
         .menu(&menu)
-        .tooltip(format!("MaxNova v5.0 (127.0.0.1:{port})"))
+        .tooltip(format!("{} (127.0.0.1:{port})", maxnova_core::ENGINE_VERSION))
         .show_menu_on_left_click(false)
         .on_menu_event(move |app_handle, event| match event.id().as_ref() {
             MENU_SHOW => restore_main_window(app_handle),

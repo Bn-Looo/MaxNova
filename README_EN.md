@@ -1,10 +1,12 @@
 <div align="center">
 
-# MaxNova v5.0
+# MaxNova v6.2.0
 
 **Native Hybrid High-Performance Local LLM Inference Engine & Desktop App (`Rust + Tauri 2 + HIP + CUDA`)**
 
-Engineered for **AMD Ryzen AI Max+ (Radeon 8060S / `gfx1151` Unified Memory)** — delivering full-speed **pure iGPU inference (zero dGPU/CUDA required)** as well as **heterogeneous Dual-GPU co-execution with an external RTX 50-series eGPU**.
+Engineered for **AMD Ryzen AI Max+ (Radeon 8060S / `gfx1151` Unified Memory)** — delivering full-speed **pure iGPU inference (up to 1M context, zero dGPU/CUDA required)** as well as **heterogeneous Dual-GPU co-execution with an external RTX 50-series eGPU**.
+
+> **What's New in v6.2.0**: Unified `18198` API port and 7-page native desktop UI with streamlined dual fastest 1M presets (`Pure iGPU Fast 1M` & `Dual-GPU Fast 1M`); native Windows Media Foundation video decode & C++ SAPI 5.4 COM audio pipeline; resumable HTTP Range 206 model downloader; transactional updater/rollback framework; isolated client bridge sync & backup/restore (WorkBuddy, DSH, Alma, Claude Code, etc.); verified 1M needle retrieval (`3/3` on `992,315` tokens at `2,154.74 tok/s` prefill; `3,251.11 tok/s` on real 52K prompt), `+43.8%–+48.3%` 4K prefill speedup on RTX 5070 Ti + 8060S Dual-GPU `.basalt` while preserving MTP/DFlash2 speculative decoding, and Dual-GGUF Wire3 `12/12` full-vocab `KL <= 4.30e-4`.
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](./LICENSE)
 [![Rust](https://img.shields.io/badge/Core-Rust%20%2B%20Tauri%202%20%2B%20Axum-orange.svg)](#architecture)

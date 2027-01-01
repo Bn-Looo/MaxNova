@@ -6,7 +6,8 @@ use std::collections::HashSet;
 use std::path::Path;
 
 pub const DUAL_GGUF_VRAM_FLOOR_MIB: u32 = 1536;
-pub const BASALT_VRAM_FLOOR_MIB: u32 = 1024;
+pub const ABSOLUTE_VRAM_FLOOR_MIB: u32 = 1024;
+pub const BASALT_VRAM_FLOOR_MIB: u32 = 1536;
 pub const DEFAULT_SAFETY_BUFFER_MIB: u32 = 256;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +81,65 @@ pub fn estimate_repetition_ratio(text: &str, ngram: usize) -> f64 {
     }
 }
 
+/// Budget result is deliberately separate from successful allocation and
+/// device acceptance. Unknown is never considered safe.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum BudgetVerdict { Unknown, Insufficient, WithinBudget }
+
+/// Required bytes must come from a backend estimate (weights + KV + workspace
+/// + draft + vision); never substitute on-disk file length for that estimate.
+pub fn admit_memory_budget(available_bytes: Option<u64>, required_bytes: Option<u64>,
+    reserve_bytes: u64) -> BudgetVerdict {
+    match (available_bytes, required_bytes) {
+        (Some(available), Some(required)) if required > 0 => {
+            match required.checked_add(reserve_bytes) {
+                Some(total) if total <= available => BudgetVerdict::WithinBudget,
+                _ => BudgetVerdict::Insufficient,
+            }
+        }
+        _ => BudgetVerdict::Unknown,
+    }
+}
+
+/// Resolve a requested model without silently substituting another model or format.
+pub fn plan_model_route(
+    requested_mode: &str,
+    model_path: &str,
+    egpu_available: bool,
+    free_mib: u32,
+    cuda_tail_available: bool,
+    requested_reserve_mib: u32,
+) -> Result<&'static str, String> {
+    let mode = requested_mode.trim().to_ascii_lowercase();
+    if crate::models::is_verified_qwen4_exl3_dir(Path::new(model_path)) {
+        return if matches!(mode.as_str(), "auto" | "igpu" | "amd" | "exl3") {
+            Ok("exl3")
+        } else {
+            Err(DualUnavailableReason::UnsupportedFormatExl3.message_zh())
+        };
+    }
+    let format = Path::new(model_path).extension()
+        .and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    let floor = requested_reserve_mib.max(BASALT_VRAM_FLOOR_MIB);
+    let eg_ok = egpu_available && free_mib >= floor;
+    match (format.as_str(), mode.as_str()) {
+        ("basalt", "auto" | "egpu" | "nvidia" | "dual") if eg_ok => Ok("egpu"),
+        ("basalt", "auto" | "egpu" | "nvidia" | "dual") =>
+            Err(format!("选定 .basalt 模型需要可用独显与至少 {floor} MiB 空闲显存；不会自动更换模型")),
+        ("gguf" | "hgn", "auto" | "igpu" | "amd") => Ok("igpu"),
+        ("gguf", "dual_gguf") if eg_ok && cuda_tail_available => Ok("dual_gguf"),
+        ("gguf", "dual_gguf") =>
+            Err(format!("双卡 GGUF 缺少可用 CUDA tail 或至少 {floor} MiB 空闲显存")),
+        ("exl3" | "safetensors", _) =>
+            Err(if format == "exl3" {
+                DualUnavailableReason::UnsupportedFormatExl3.message_zh()
+            } else {
+                "该模型格式尚未完成原生推理验收".into()
+            }),
+        _ => Err(format!("模型格式 .{format} 不支持所选模式 {mode}，请显式选择兼容模式")),
+    }
+}
+
 pub fn select_auto_policy(inp: &AutoPolicyInput) -> AutoPolicyDecision {
     let req = inp.requested_mode.trim().to_ascii_lowercase();
     let fmt = inp.model_format.trim().to_ascii_lowercase();
@@ -110,6 +170,21 @@ pub fn select_auto_policy(inp: &AutoPolicyInput) -> AutoPolicyDecision {
         3
     };
 
+    if !matches!(fmt.as_str(), "gguf" | "hgn" | "basalt" | "exl3") {
+        return AutoPolicyDecision {
+            mode: req.clone(), overridden: false, should_switch: false,
+            recommended_mtp: 0, recommended_lookup: false, vram_guard_ok: false,
+            reason: "unsupported_model_format".into(),
+        };
+    }
+    if matches!((req.as_str(), fmt.as_str()),
+        ("igpu" | "dual_gguf", "basalt") | ("egpu", "gguf" | "hgn") | ("dual_gguf", "hgn")) {
+        return AutoPolicyDecision {
+            mode: req.clone(), overridden: false, should_switch: false,
+            recommended_mtp: 0, recommended_lookup: false, vram_guard_ok: false,
+            reason: "incompatible_mode_for_requested_model".into(),
+        };
+    }
     // Never override an explicit user mode.
     if matches!(req.as_str(), "igpu" | "dual_gguf" | "egpu") {
         let vram_ok = match req.as_str() {
@@ -142,52 +217,19 @@ pub fn select_auto_policy(inp: &AutoPolicyInput) -> AutoPolicyDecision {
             };
         }
         return AutoPolicyDecision {
-            mode: "igpu".into(),
-            overridden: true,
-            should_switch: loaded != "igpu",
-            recommended_mtp: mtp_hint("igpu"),
-            recommended_lookup: inp.repetition_ratio >= 0.15,
+            mode: "egpu".into(),
+            overridden: false,
+            should_switch: false,
+            recommended_mtp: 0,
+            recommended_lookup: false,
             vram_guard_ok: false,
-            reason: "basalt_vram_below_floor_fallback_igpu".into(),
+            reason: "basalt_vram_below_floor_keep_model_block_start".into(),
         };
     }
 
-    let dual_safe = inp.egpu_available && free >= DUAL_GGUF_VRAM_FLOOR_MIB.saturating_add(buf);
-    let dual_hard_ok = inp.egpu_available && free >= DUAL_GGUF_VRAM_FLOOR_MIB;
+    // Auto keeps the chosen GGUF/HGN on the existing verified single-AMD path.
+    // Dual dispatch requires an explicit backend capability/quality receipt.
 
-    if loaded == "dual_gguf" && dual_hard_ok {
-        return AutoPolicyDecision {
-            mode: "dual_gguf".into(),
-            overridden: true,
-            should_switch: false,
-            recommended_mtp: mtp_hint("dual_gguf"),
-            recommended_lookup: inp.repetition_ratio >= 0.15,
-            vram_guard_ok: true,
-            reason: "keep_loaded_dual_gguf_avoid_reload".into(),
-        };
-    }
-    if loaded == "igpu" && (!dual_safe || inp.prompt_tokens < 2048) {
-        return AutoPolicyDecision {
-            mode: "igpu".into(),
-            overridden: true,
-            should_switch: false,
-            recommended_mtp: mtp_hint("igpu"),
-            recommended_lookup: inp.repetition_ratio >= 0.15,
-            vram_guard_ok: true,
-            reason: "keep_loaded_igpu_avoid_reload".into(),
-        };
-    }
-    if dual_safe {
-        return AutoPolicyDecision {
-            mode: "dual_gguf".into(),
-            overridden: true,
-            should_switch: loaded != "dual_gguf",
-            recommended_mtp: mtp_hint("dual_gguf"),
-            recommended_lookup: inp.repetition_ratio >= 0.15,
-            vram_guard_ok: true,
-            reason: "gguf_auto_dual_within_vram_guard".into(),
-        };
-    }
     AutoPolicyDecision {
         mode: "igpu".into(),
         overridden: true,
@@ -195,7 +237,7 @@ pub fn select_auto_policy(inp: &AutoPolicyInput) -> AutoPolicyDecision {
         recommended_mtp: mtp_hint("igpu"),
         recommended_lookup: inp.repetition_ratio >= 0.15,
         vram_guard_ok: true,
-        reason: "gguf_auto_igpu_vram_guard_or_no_egpu".into(),
+        reason: "gguf_auto_verified_igpu_path".into(),
     }
 }
 
@@ -213,7 +255,7 @@ pub fn resolve_gguf_mode(
         return if requested_mode == "egpu" { "egpu" } else { "igpu" };
     }
     let pref = dual_gguf_pref.trim().to_ascii_lowercase();
-    if pref == "igpu" || (requested_mode == "igpu" && pref == "igpu") {
+    if pref == "igpu" || matches!(requested_mode.trim().to_ascii_lowercase().as_str(), "igpu" | "amd") {
         return "igpu";
     }
     if pref == "auto" {
@@ -282,7 +324,7 @@ pub fn short_egpu_label(egpu_name: &str) -> String {
 
 pub fn short_igpu_label(igpu_name: &str) -> String {
     if igpu_name.is_empty() {
-        return "8060S".into();
+        return "核显未知".into();
     }
     igpu_name
         .replace("AMD ", "")
@@ -297,6 +339,7 @@ pub fn backend_label(mode: &str, egpu_name: &str, igpu_name: &str) -> String {
     match mode {
         "dual_gguf" => format!("{eg} + {ig} 双卡合体 (.gguf)"),
         "egpu" => format!("{eg} + {ig}"),
+        "exl3" => format!("AMD {ig} · 原生 EXL3 (gfx1151)"),
         _ => {
             if ig.to_ascii_uppercase().starts_with("AMD") {
                 ig
@@ -316,33 +359,35 @@ pub fn detect_hardware_tier(
     v17_marker_path: Option<&Path>,
 ) -> HardwareTier {
     let egpu_available = egpu_present && egpu_free_mib >= BASALT_VRAM_FLOOR_MIB && basalt_v17_exists;
-    let dual_accepted = std::env::var("MAXNOVA_DUAL_ACCEPTED").as_deref() == Ok("1")
-        || v17_marker_path.map(|p| p.is_file()).unwrap_or(false)
-        || egpu_available;
+    // Existing legacy marker/env lacks a bound GPU UUID, engine digest and
+    // quality receipt. Device availability is not evidence of acceptance.
+    // Until the verified receipt protocol is wired, report ready-but-unverified.
+    let _ = v17_marker_path;
+    let dual_accepted = false;
     let eg_short = short_egpu_label(egpu_name);
     let (tier, label, ui_hint) = if !egpu_present && !egpu_available {
         (
             "igpu_only",
             format!("纯核显 ({igpu_name})"),
-            "纯核显模式 · 未连接显卡坞，插坞后自动识别双卡",
+            "纯核显模式 · 未连接独显/显卡坞，插坞后自动识别双卡",
         )
     } else if dual_accepted && egpu_available {
         (
             "dual_accepted",
-            format!("双卡 v17 已验收 ({igpu_name} + {eg_short})"),
+            format!("双卡已验收 ({igpu_name} + {eg_short})"),
             "双卡已验收",
         )
     } else if egpu_available {
         (
             "dock_ready",
-            format!("已连接显卡坞 ({eg_short}，双卡待验收)"),
-            "已连接显卡坞 · 双卡待验收",
+            format!("已检测到独显 ({eg_short}，双卡待验收)"),
+            "已检测到独显 · 双卡待验收",
         )
     } else {
         (
             "dock_low_vram",
-            format!("显卡坞可用但显存不足 ({eg_short})"),
-            "显卡坞可用但显存不足",
+            format!("独显暂不可用或资源不足 ({eg_short})"),
+            "独显暂不可用 · 请检查后端与剩余显存",
         )
     };
     HardwareTier {
@@ -357,9 +402,322 @@ pub fn detect_hardware_tier(
     }
 }
 
+/// Explicit machine-readable reason why Dual-GPU mode cannot be used.
+/// Never silently fall back to pure iGPU while displaying Dual in the UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DualUnavailableReason {
+    NoDiscreteGpu,
+    TelemetryUnavailable,
+    VramBelowLaunchFloor { free_mib: u32, required_mib: u32 },
+    UnsupportedFormatExl3,
+    UnsupportedFormat { format: String },
+    ContextExceedsDualEnvelope { ctx_tokens: u32, max_dual_ctx: u32 },
+    MissingCudaRuntimeDlls { missing: Vec<String> },
+    HardwareQualificationHold,
+    DualNotVerifiedFaster,
+}
+
+impl DualUnavailableReason {
+    pub fn message_zh(&self) -> String {
+        match self {
+            Self::NoDiscreteGpu => "未检测到独显/显卡坞，当前仅可使用 AMD 纯核显模式".into(),
+            Self::TelemetryUnavailable => {
+                "独显遥测未就绪，无法确认显存保护线与设备身份，暂不启用双卡模式".into()
+            }
+            Self::VramBelowLaunchFloor { free_mib, required_mib } => format!(
+                "独显空闲显存 {free_mib} MiB 低于双卡启动保护线 {required_mib} MiB，暂不启用双卡模式"
+            ),
+            Self::UnsupportedFormatExl3 => {
+                "当前 EXL3 格式仅支持 AMD 纯核显原生加速；如需双卡协同请选用 Basalt 或已验证的 GGUF 模型".into()
+            }
+            Self::UnsupportedFormat { format } => {
+                format!("当前模型格式 .{format} 尚未支持双卡协同，请选择纯核显兼容路径")
+            }
+            Self::ContextExceedsDualEnvelope { ctx_tokens, max_dual_ctx } => format!(
+                "当前上下文 {ctx_tokens} 超过双卡验证上限 {max_dual_ctx}，纯核显统一内存路径更稳且容量更大"
+            ),
+            Self::MissingCudaRuntimeDlls { missing } => format!(
+                "双卡运行库不完整，缺少：{}；请先补齐运行库再启用双卡模式",
+                missing.join(", ")
+            ),
+            Self::HardwareQualificationHold => {
+                "双卡 GGUF 真实硬件资格门仍为 HOLD，须完成真机验证后方可启用".into()
+            }
+            Self::DualNotVerifiedFaster => {
+                "双卡收益未完成本机验收，默认推荐使用已验证的纯核显模式".into()
+            }
+        }
+    }
+}
+
+/// Only two user-facing compute modes exist in the UI: pure iGPU and Dual-GPU.
+/// The `dual_gguf` twin backend stays an internal implementation detail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserFacingMode {
+    Igpu,
+    Dual,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SmartDispatchInput {
+    pub model_format: String,
+    pub ctx_tokens: u32,
+    pub egpu_present: bool,
+    pub egpu_telemetry_ok: bool,
+    pub egpu_free_mib: u32,
+    pub vram_floor_mib: u32,
+    pub dual_verified_faster: bool,
+    pub cuda_tail_available: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SmartDispatchRecommendation {
+    pub recommended_mode: UserFacingMode,
+    /// Internal backend route (`"igpu"`, `"exl3"`, `"dual_gguf"`, `"egpu"`).
+    /// Never expose `"dual_gguf"` as a 3rd mode selector in the UI.
+    pub internal_backend: String,
+    pub show_dgpu_metrics: bool,
+    pub dual_eligible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual_unavailable_reason: Option<DualUnavailableReason>,
+    pub reason_zh: String,
+}
+
+/// Smart iGPU vs Dual-GPU switching policy.
+/// Recommends Dual ONLY when a compatible dGPU is present, telemetry is fresh,
+/// free VRAM meets the floor, context fits the dual envelope, AND dual mode is
+/// verified faster & compatible.
+pub fn smart_dispatch_recommendation(inp: &SmartDispatchInput) -> SmartDispatchRecommendation {
+    let fmt = inp.model_format.trim().to_ascii_lowercase();
+    let floor = inp.vram_floor_mib.max(BASALT_VRAM_FLOOR_MIB);
+    let show_dgpu = inp.egpu_present;
+
+    if !inp.egpu_present {
+        let internal = if fmt == "exl3" { "exl3" } else { "igpu" };
+        let reason = DualUnavailableReason::NoDiscreteGpu;
+        return SmartDispatchRecommendation {
+            recommended_mode: UserFacingMode::Igpu,
+            internal_backend: internal.into(),
+            show_dgpu_metrics: false,
+            dual_eligible: false,
+            reason_zh: "未检测到独显/显卡坞，已自动保持纯核显模式并隐藏独显指标".into(),
+            dual_unavailable_reason: Some(reason),
+        };
+    }
+
+    if fmt == "exl3" {
+        let reason = DualUnavailableReason::UnsupportedFormatExl3;
+        return SmartDispatchRecommendation {
+            recommended_mode: UserFacingMode::Igpu,
+            internal_backend: "exl3".into(),
+            show_dgpu_metrics: show_dgpu,
+            dual_eligible: false,
+            reason_zh: reason.message_zh(),
+            dual_unavailable_reason: Some(reason),
+        };
+    }
+
+    if !inp.egpu_telemetry_ok {
+        let reason = DualUnavailableReason::TelemetryUnavailable;
+        return SmartDispatchRecommendation {
+            recommended_mode: UserFacingMode::Igpu,
+            internal_backend: "igpu".into(),
+            show_dgpu_metrics: show_dgpu,
+            dual_eligible: false,
+            reason_zh: reason.message_zh(),
+            dual_unavailable_reason: Some(reason),
+        };
+    }
+
+    if inp.egpu_free_mib < floor {
+        let reason = DualUnavailableReason::VramBelowLaunchFloor {
+            free_mib: inp.egpu_free_mib,
+            required_mib: floor,
+        };
+        return SmartDispatchRecommendation {
+            recommended_mode: UserFacingMode::Igpu,
+            internal_backend: "igpu".into(),
+            show_dgpu_metrics: show_dgpu,
+            dual_eligible: false,
+            reason_zh: reason.message_zh(),
+            dual_unavailable_reason: Some(reason),
+        };
+    }
+
+    if fmt == "basalt" {
+        if inp.dual_verified_faster {
+            return SmartDispatchRecommendation {
+                recommended_mode: UserFacingMode::Dual,
+                internal_backend: "egpu".into(),
+                show_dgpu_metrics: true,
+                dual_eligible: true,
+                dual_unavailable_reason: None,
+                reason_zh: "已检测到兼容独显且 .basalt 双卡路径已验收，推荐使用双卡模式".into(),
+            };
+        }
+        return SmartDispatchRecommendation {
+            recommended_mode: UserFacingMode::Dual,
+            internal_backend: "egpu".into(),
+            show_dgpu_metrics: true,
+            dual_eligible: true,
+            dual_unavailable_reason: None,
+            reason_zh: ".basalt 模型需要独显路径，当前显存满足保护线（性能待本机复验）".into(),
+        };
+    }
+
+    if fmt == "gguf" {
+        if inp.ctx_tokens > 65_536 {
+            let reason = DualUnavailableReason::ContextExceedsDualEnvelope {
+                ctx_tokens: inp.ctx_tokens,
+                max_dual_ctx: 65_536,
+            };
+            return SmartDispatchRecommendation {
+                recommended_mode: UserFacingMode::Igpu,
+                internal_backend: "igpu".into(),
+                show_dgpu_metrics: show_dgpu,
+                dual_eligible: false,
+                reason_zh: reason.message_zh(),
+                dual_unavailable_reason: Some(reason),
+            };
+        }
+        if inp.cuda_tail_available && inp.dual_verified_faster {
+            return SmartDispatchRecommendation {
+                recommended_mode: UserFacingMode::Dual,
+                internal_backend: "dual_gguf".into(),
+                show_dgpu_metrics: true,
+                dual_eligible: true,
+                dual_unavailable_reason: None,
+                reason_zh: "已确认双卡 GGUF 更快且兼容，推荐使用双卡模式".into(),
+            };
+        }
+        let reason = if inp.cuda_tail_available {
+            DualUnavailableReason::DualNotVerifiedFaster
+        } else {
+            DualUnavailableReason::HardwareQualificationHold
+        };
+        return SmartDispatchRecommendation {
+            recommended_mode: UserFacingMode::Igpu,
+            internal_backend: "igpu".into(),
+            show_dgpu_metrics: show_dgpu,
+            dual_eligible: inp.cuda_tail_available,
+            reason_zh: reason.message_zh(),
+            dual_unavailable_reason: Some(reason),
+        };
+    }
+
+    let reason = DualUnavailableReason::UnsupportedFormat { format: fmt };
+    SmartDispatchRecommendation {
+        recommended_mode: UserFacingMode::Igpu,
+        internal_backend: "igpu".into(),
+        show_dgpu_metrics: show_dgpu,
+        dual_eligible: false,
+        reason_zh: reason.message_zh(),
+        dual_unavailable_reason: Some(reason),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smart_dispatch_hides_dgpu_when_unplugged_and_keeps_two_modes() {
+        let unplugged = smart_dispatch_recommendation(&SmartDispatchInput {
+            model_format: "gguf".into(),
+            ctx_tokens: 32_768,
+            egpu_present: false,
+            egpu_telemetry_ok: false,
+            egpu_free_mib: 0,
+            vram_floor_mib: 1536,
+            dual_verified_faster: true,
+            cuda_tail_available: true,
+        });
+        assert_eq!(unplugged.recommended_mode, UserFacingMode::Igpu);
+        assert!(!unplugged.show_dgpu_metrics);
+        assert_eq!(unplugged.internal_backend, "igpu");
+
+        // Plugged but unverified -> still recommends iGPU, shows dGPU metrics.
+        let unverified = smart_dispatch_recommendation(&SmartDispatchInput {
+            model_format: "gguf".into(),
+            ctx_tokens: 32_768,
+            egpu_present: true,
+            egpu_telemetry_ok: true,
+            egpu_free_mib: 12000,
+            vram_floor_mib: 1536,
+            dual_verified_faster: false,
+            cuda_tail_available: true,
+        });
+        assert_eq!(unverified.recommended_mode, UserFacingMode::Igpu);
+        assert!(unverified.show_dgpu_metrics);
+        assert!(unverified.dual_eligible);
+
+        // Plugged, verified faster, GGUF <= 64K -> Dual (internal dual_gguf, NOT 3rd mode).
+        let dual = smart_dispatch_recommendation(&SmartDispatchInput {
+            model_format: "gguf".into(),
+            ctx_tokens: 32_768,
+            egpu_present: true,
+            egpu_telemetry_ok: true,
+            egpu_free_mib: 12000,
+            vram_floor_mib: 1536,
+            dual_verified_faster: true,
+            cuda_tail_available: true,
+        });
+        assert_eq!(dual.recommended_mode, UserFacingMode::Dual);
+        assert_eq!(dual.internal_backend, "dual_gguf");
+        assert!(dual.show_dgpu_metrics);
+
+        // Plugged, verified, GGUF > 64K -> iGPU unified memory.
+        let long_ctx = smart_dispatch_recommendation(&SmartDispatchInput {
+            model_format: "gguf".into(),
+            ctx_tokens: 131_072,
+            egpu_present: true,
+            egpu_telemetry_ok: true,
+            egpu_free_mib: 12000,
+            vram_floor_mib: 1536,
+            dual_verified_faster: true,
+            cuda_tail_available: true,
+        });
+        assert_eq!(long_ctx.recommended_mode, UserFacingMode::Igpu);
+        assert_eq!(long_ctx.internal_backend, "igpu");
+    }
+
+    #[test]
+    fn route_preserves_requested_format_and_vram_floor() {
+        for free in [0, 1024, 1535] {
+            assert!(plan_model_route("auto","a.basalt",true,free,true,1024).is_err());
+        }
+        assert_eq!(plan_model_route("auto","a.basalt",true,1536,true,1024).unwrap(), "egpu");
+        assert!(plan_model_route("auto","a.basalt",true,1536,true,2048).is_err());
+        assert_eq!(plan_model_route("auto","a.gguf",true,12000,true,1536).unwrap(), "igpu");
+        assert_eq!(plan_model_route("dual_gguf","a.gguf",true,4096,true,1536).unwrap(), "dual_gguf");
+        assert!(plan_model_route("dual_gguf","a.gguf",true,4096,false,1536).is_err());
+        assert!(plan_model_route("egpu","a.gguf",true,4096,true,1536).is_err());
+        assert!(plan_model_route("igpu","a.basalt",true,4096,true,1536).is_err());
+        assert!(plan_model_route("auto","a.gguf.exe",true,4096,true,1536).is_err());
+        assert!(plan_model_route("auto","a.exl3",true,4096,true,1536).is_err());
+    }
+
+    #[test]
+    fn actual_budget_uses_required_and_reserved_and_checks_overflow() {
+        use BudgetVerdict::*;
+        assert_eq!(admit_memory_budget(None,Some(10),2),Unknown);
+        assert_eq!(admit_memory_budget(Some(20),None,2),Unknown);
+        assert_eq!(admit_memory_budget(Some(20),Some(0),2),Unknown);
+        assert_eq!(admit_memory_budget(Some(20),Some(18),2),WithinBudget);
+        assert_eq!(admit_memory_budget(Some(19),Some(18),2),Insufficient);
+        assert_eq!(admit_memory_budget(Some(u64::MAX),Some(u64::MAX),1),Insufficient);
+    }
+
+    #[test]
+    fn hardware_available_is_not_verified() {
+        let h = detect_hardware_tier("", "RTX 5070 Ti", true, 10000, true, None);
+        assert!(h.egpu_available);
+        assert!(!h.dual_accepted);
+        assert_eq!(h.tier, "dock_ready");
+        assert_eq!(short_igpu_label(""), "核显未知");
+    }
 
     #[test]
     fn adaptive_drafter_routing() {
@@ -397,7 +755,57 @@ mod tests {
             ..Default::default()
         };
         let d2 = select_auto_policy(&fallback);
-        assert_eq!(d2.mode, "igpu");
+        assert_eq!(d2.mode, "egpu");
+        assert!(!d2.should_switch);
         assert!(!d2.vram_guard_ok);
+    }
+
+    #[test]
+    fn exl3_and_unavailable_reasons_return_plain_chinese() {
+        let exl3 = smart_dispatch_recommendation(&SmartDispatchInput {
+            model_format: "exl3".into(),
+            ctx_tokens: 32_768,
+            egpu_present: true,
+            egpu_telemetry_ok: true,
+            egpu_free_mib: 12000,
+            vram_floor_mib: 1536,
+            dual_verified_faster: true,
+            cuda_tail_available: true,
+        });
+        assert_eq!(exl3.recommended_mode, UserFacingMode::Igpu);
+        assert!(!exl3.dual_eligible);
+        assert_eq!(
+            exl3.dual_unavailable_reason,
+            Some(DualUnavailableReason::UnsupportedFormatExl3)
+        );
+        assert!(exl3.reason_zh.contains("EXL3") && exl3.reason_zh.contains("Basalt"));
+
+        let err = plan_model_route("auto", "foo.exl3", true, 12000, true, 1536).unwrap_err();
+        assert!(err.contains("EXL3") && err.contains("纯核显"));
+
+        let low = smart_dispatch_recommendation(&SmartDispatchInput {
+            model_format: "gguf".into(),
+            ctx_tokens: 32_768,
+            egpu_present: true,
+            egpu_telemetry_ok: true,
+            egpu_free_mib: 1100,
+            vram_floor_mib: 1536,
+            dual_verified_faster: true,
+            cuda_tail_available: true,
+        });
+        assert_eq!(
+            low.dual_unavailable_reason,
+            Some(DualUnavailableReason::VramBelowLaunchFloor {
+                free_mib: 1100,
+                required_mib: 1536,
+            })
+        );
+        assert!(low.reason_zh.contains("1100") && low.reason_zh.contains("1536"));
+
+        let dll_msg = DualUnavailableReason::MissingCudaRuntimeDlls {
+            missing: vec!["cudart64_13.dll".into()],
+        }
+        .message_zh();
+        assert!(dll_msg.contains("cudart64_13.dll"));
     }
 }

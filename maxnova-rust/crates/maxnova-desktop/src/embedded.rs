@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use maxnova_core::EngineManager;
-use maxnova_server::{build_router_with_port, resolve_repo_root, serve_loopback, EngineManagerBackend};
+use maxnova_server::{build_router_with_port, resolve_repo_root, serve_bound_listener, EngineManagerBackend};
 use tokio::sync::watch;
 
 #[allow(dead_code)]
@@ -34,14 +34,16 @@ impl EmbeddedServerHandle {
             Some(self.mode.clone())
         };
         tokio::spawn(async move {
-            let _ = mgr.start_service(mode, None).await;
+            if let Err(e) = mgr.start_service(mode, None).await { tracing::error!("service start failed: {e:#}"); }
         });
     }
 
     pub fn request_service_stop(&self) {
         let mgr = self.mgr.clone();
         tokio::spawn(async move {
-            mgr.stop_service().await;
+            if let Err(err)=mgr.try_stop_service().await {
+                tracing::error!("service stop not verified: {err:#}");
+            }
         });
     }
 
@@ -49,20 +51,16 @@ impl EmbeddedServerHandle {
         self.shutdown_tx.subscribe()
     }
 
-    pub async fn shutdown(self) {
-        self.mgr.stop_service().await;
+    pub async fn shutdown(&mut self) -> Result<()> {
+        // Do not drop the manager or report success if the owned Job could not
+        // confirm its exit. The GUI keeps the control plane available to retry.
+        self.mgr.try_stop_service().await?;
         let _ = self.shutdown_tx.send(true);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(4), self.task).await;
+        tokio::time::timeout(std::time::Duration::from_secs(4), &mut self.task)
+            .await.map_err(|_| anyhow::anyhow!("HTTP listener did not finish before shutdown deadline"))??;
+        Ok(())
     }
 
-    pub fn signal_shutdown(&self) {
-        let mgr = self.mgr.clone();
-        let tx = self.shutdown_tx.clone();
-        tokio::spawn(async move {
-            mgr.stop_service().await;
-            let _ = tx.send(true);
-        });
-    }
 }
 
 fn resolve_web_dir(repo_root: &PathBuf, explicit: Option<PathBuf>) -> PathBuf {
@@ -88,15 +86,23 @@ fn resolve_web_dir(repo_root: &PathBuf, explicit: Option<PathBuf>) -> PathBuf {
 
 /// Start the full production Axum + Tokio + `EngineManager` server on `127.0.0.1:<port>`.
 pub async fn start_embedded_server(
+    mgr:Arc<EngineManager>,
     port: u16,
     mode: String,
     web_dir: Option<PathBuf>,
     mut external_shutdown_rx: watch::Receiver<bool>,
 ) -> Result<EmbeddedServerHandle> {
-    let repo_root = resolve_repo_root(web_dir.as_deref());
-    let resolved_web_dir = resolve_web_dir(&repo_root, web_dir);
+    let (repo_root,resolved_web_dir)=if !maxnova_core::config::native_workers_enabled(){
+        // Re-check exact packaged assets; never resolve a historic WebUI path.
+        let web=maxnova_core::config::prepare_preview_web_dir(&std::env::current_exe()?,web_dir.as_deref())?;
+        let root=web.parent().ok_or_else(||anyhow::anyhow!("preview asset directory lacks parent"))?.to_path_buf();
+        (root,web)
+    }else{
+        let root=resolve_repo_root(web_dir.as_deref());let web=resolve_web_dir(&root,web_dir);(root,web)
+    };
 
-    let mgr = Arc::new(EngineManager::new(repo_root, port));
+    if !mgr.storage_ready(){anyhow::bail!("candidate data root not exclusively owned");}
+    let _=repo_root;
     mgr.spawn_background_tasks();
 
     let backend = Arc::new(EngineManagerBackend::new(mgr.clone()));
@@ -107,40 +113,32 @@ pub async fn start_embedded_server(
     let mgr_for_shutdown = mgr.clone();
     tokio::spawn(async move {
         if external_shutdown_rx.changed().await.is_ok() && *external_shutdown_rx.borrow() {
-            mgr_for_shutdown.stop_service().await;
-            let _ = tx_bridge.send(true);
+            match mgr_for_shutdown.try_stop_service().await {
+                Ok(()) => { let _=tx_bridge.send(true); }
+                Err(e) => tracing::error!("external shutdown not verified: {e:#}"),
+            }
         }
     });
 
     let router = build_router_with_port(backend, resolved_web_dir, port, Some(internal_tx.clone()));
 
-    // Bind & run Axum strictly on 127.0.0.1:<port>
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<()>>();
+    // Retain the actual bound socket. Never report ready then release the port.
+    let addr = format!("127.0.0.1:{port}");
+    let listener = tokio::net::TcpListener::bind(&addr).await.map_err(|e| {
+        anyhow::anyhow!(
+            "无法绑定唯一生效地址 {addr}: {e}（请检查端口是否被占用或修改 maxnova_config.json 的 app.listen_port）"
+        )
+    })?;
+    let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
     let task = tokio::spawn(async move {
-        let addr = format!("127.0.0.1:{port}");
-        match tokio::net::TcpListener::bind(&addr).await {
-            Ok(listener) => {
-                let _ = ready_tx.send(Ok(()));
-                drop(listener);
-                // Re-bind via serve_loopback immediately (port is free right here)
-                let _ = serve_loopback(port, router, internal_rx).await;
-            }
-            Err(e) => {
-                let _ = ready_tx.send(Err(anyhow::anyhow!("failed to bind {addr}: {e}")));
-            }
+        if let Err(e) = serve_bound_listener(listener, router, internal_rx).await {
+            tracing::error!("embedded server stopped: {e:#}");
         }
     });
 
-    ready_rx
-        .await
-        .map_err(|_| anyhow::anyhow!("embedded server startup channel dropped"))??;
-
-    // Brief yield so `serve_loopback` completes its bind before WebView navigates
-    tokio::time::sleep(std::time::Duration::from_millis(35)).await;
-
     Ok(EmbeddedServerHandle {
-        port,
-        base_url: format!("http://127.0.0.1:{port}"),
+        port: bound_port,
+        base_url: format!("http://127.0.0.1:{bound_port}"),
         mode,
         mgr,
         shutdown_tx: internal_tx,

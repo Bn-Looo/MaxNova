@@ -1,40 +1,61 @@
 use std::path::PathBuf;
 
-/// Required WebView2 browser flags so Chromium NEVER allocates VRAM on RTX 5070 Ti.
+/// Conservative WebView2 flags requesting software rendering; actual GPU use is unverified.
+/// Includes `<-loopback>;[::1]` (BS-02) so system proxies cannot hijack local loopback traffic.
 pub const WEBVIEW2_GPU_SAFE_ARGS: &str =
-    "--proxy-bypass-list=127.0.0.1;localhost --disable-gpu --disable-gpu-compositing";
+    "--proxy-bypass-list=127.0.0.1;localhost;[::1];<-loopback> --disable-gpu --disable-gpu-compositing";
 
-pub const SINGLE_INSTANCE_MUTEX_GLOBAL: &str = "Global\\MaxNovaRustDesktopSingleInstance";
-pub const SINGLE_INSTANCE_MUTEX_LOCAL: &str = "Local\\MaxNovaRustDesktopSingleInstance";
-pub const SHOW_EVENT_GLOBAL: &str = "Global\\MaxNovaRustDesktopShowEvent";
-pub const SHOW_EVENT_LOCAL: &str = "Local\\MaxNovaRustDesktopShowEvent";
+pub const SINGLE_INSTANCE_MUTEX_GLOBAL: &str = "Global\\MaxNovaRustDesktopV6SingleInstance";
+pub const SINGLE_INSTANCE_MUTEX_LOCAL: &str = "Local\\MaxNovaRustDesktopV6SingleInstance";
+pub const SHOW_EVENT_GLOBAL: &str = "Global\\MaxNovaRustDesktopV6ShowEvent";
+pub const SHOW_EVENT_LOCAL: &str = "Local\\MaxNovaRustDesktopV6ShowEvent";
+
+/// Compute a short deterministic FNV-1a hex scope for the current executable directory
+/// (BS-05) so different installations or isolated test candidates do not collide on a
+/// single global mutex/event name, while re-launching the same install wakes its window.
+pub fn instance_scope_tag() -> String {
+    let key = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_string_lossy().to_ascii_lowercase()))
+        .unwrap_or_else(|| "default".to_string());
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in key.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn scoped_name(base: &str) -> String {
+    format!("{base}_{}", instance_scope_tag())
+}
 
 /// Configure WebView2 environment variables BEFORE Tauri/WebView2 initializes.
-/// Guarantees 0 MiB dGPU VRAM usage and isolates profile from legacy C# MaxNova.exe.
-pub fn configure_webview2_environment() -> PathBuf {
-    let existing = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
-    let merged = if existing.trim().is_empty() {
-        WEBVIEW2_GPU_SAFE_ARGS.to_string()
-    } else {
-        let mut s = existing.trim().to_string();
-        for flag in WEBVIEW2_GPU_SAFE_ARGS.split_whitespace() {
-            if !s.contains(flag) {
-                s.push(' ');
-                s.push_str(flag);
-            }
+/// Isolates candidate profile; does not attest measured dGPU VRAM usage.
+pub fn configure_webview2_environment() -> std::io::Result<PathBuf> {
+    // Only this candidate process is modified. Do not inherit user/browser
+    // override arguments, remote debugging, or unrelated runtime folders.
+    // Disable-GPU flags are a conservative request, not a measurement of GPU use.
+    for (key,_) in std::env::vars_os() {
+        if key.to_string_lossy().to_ascii_uppercase().starts_with("WEBVIEW2_") {
+            std::env::remove_var(key);
         }
-        s
-    };
-    std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", merged);
-
-    let data_dir = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("MaxNova")
-        .join("WebView2Data-Rust");
-    let _ = std::fs::create_dir_all(&data_dir);
+    }
+    let data_dir = maxnova_core::config::user_data_dir().join("WebView2Data-Rust");
+    match std::fs::symlink_metadata(&data_dir) {
+        Ok(_)=>{},
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>std::fs::create_dir(&data_dir)?,
+        Err(e)=>return Err(e),
+    }
+    let meta=std::fs::symlink_metadata(&data_dir)?;
+    if !meta.is_dir()||meta.file_type().is_symlink(){return Err(std::io::Error::other("candidate WebView2 data directory is not an ordinary directory"));}
+    #[cfg(windows)] {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes()&0x400!=0{return Err(std::io::Error::other("candidate WebView2 reparse directory refused"));}
+    }
+    std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",WEBVIEW2_GPU_SAFE_ARGS);
     std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &data_dir);
-    data_dir
+    Ok(data_dir)
 }
 
 #[cfg(windows)]
@@ -88,23 +109,19 @@ mod imp {
         pub fn acquire() -> Option<Self> {
             unsafe {
                 let mut use_global = true;
-                let global_w = to_wide(SINGLE_INSTANCE_MUTEX_GLOBAL);
+                let global_w = to_wide(&scoped_name(SINGLE_INSTANCE_MUTEX_GLOBAL));
                 let mut h_mutex = CreateMutexW(null(), 1, global_w.as_ptr());
                 let mut last_err = GetLastError();
                 if h_mutex.is_null() && last_err == ERROR_ACCESS_DENIED {
                     use_global = false;
-                    let local_w = to_wide(SINGLE_INSTANCE_MUTEX_LOCAL);
+                    let local_w = to_wide(&scoped_name(SINGLE_INSTANCE_MUTEX_LOCAL));
                     h_mutex = CreateMutexW(null(), 1, local_w.as_ptr());
                     last_err = GetLastError();
                 }
 
                 if h_mutex.is_null() {
-                    // Fail open rather than preventing user from launching app.
-                    return Some(Self {
-                        mutex_handle: null_mut(),
-                        show_event_handle: null_mut(),
-                        use_global,
-                    });
+                    // A failed identity lock must not permit a competing instance.
+                    return None;
                 }
 
                 if last_err == ERROR_ALREADY_EXISTS {
@@ -114,14 +131,14 @@ mod imp {
                 }
 
                 let ev_name = if use_global {
-                    SHOW_EVENT_GLOBAL
+                    scoped_name(SHOW_EVENT_GLOBAL)
                 } else {
-                    SHOW_EVENT_LOCAL
+                    scoped_name(SHOW_EVENT_LOCAL)
                 };
-                let ev_w = to_wide(ev_name);
+                let ev_w = to_wide(&ev_name);
                 let mut h_event = CreateEventW(null(), 0, 0, ev_w.as_ptr());
                 if h_event.is_null() && use_global {
-                    let local_ev = to_wide(SHOW_EVENT_LOCAL);
+                    let local_ev = to_wide(&scoped_name(SHOW_EVENT_LOCAL));
                     h_event = CreateEventW(null(), 0, 0, local_ev.as_ptr());
                 }
 
@@ -179,12 +196,17 @@ mod imp {
         }
     }
 
+    /// Public helper to wake an already-running MaxNova GUI window when port
+    /// probing identifies a same-instance occupant.
+    pub fn wake_existing_instance() {
+        signal_existing_instance(true);
+        signal_existing_instance(false);
+    }
+
     fn signal_existing_instance(use_global: bool) {
-        let names: &[&str] = if use_global {
-            &[SHOW_EVENT_GLOBAL, SHOW_EVENT_LOCAL]
-        } else {
-            &[SHOW_EVENT_LOCAL, SHOW_EVENT_GLOBAL]
-        };
+        let g = scoped_name(SHOW_EVENT_GLOBAL);
+        let l = scoped_name(SHOW_EVENT_LOCAL);
+        let names: [&str; 2] = if use_global { [&g, &l] } else { [&l, &g] };
         for name in names {
             unsafe {
                 let w = to_wide(name);
@@ -222,10 +244,52 @@ mod imp {
             );
         }
     }
+
+    /// Lightweight system sleep/resume detector (BS-01): invokes `on_resume()` when the
+    /// OS wakes from sleep/hibernate (`WM_POWERBROADCAST` / `PBT_APMRESUME*` or wall-clock jump).
+    /// Zero polling of GPU or driver APIs; safe on all Windows configurations.
+    pub fn spawn_power_resume_watcher<F>(mut on_resume: F)
+    where
+        F: FnMut(u64) + Send + 'static,
+    {
+        let _ = std::thread::Builder::new()
+            .name("maxnova-power-resume".to_string())
+            .spawn(move || {
+                use std::time::{Duration, Instant, SystemTime};
+                let mut last_wall = SystemTime::now();
+                let mut last_mono = Instant::now();
+                loop {
+                    std::thread::sleep(Duration::from_secs(5));
+                    let now_wall = SystemTime::now();
+                    let now_mono = Instant::now();
+                    let mono_ms = now_mono.duration_since(last_mono).as_millis() as u64;
+                    let wall_ms = now_wall
+                        .duration_since(last_wall)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(mono_ms);
+                    // A wall-clock jump >20s beyond monotonic elapsed time indicates OS suspend/resume.
+                    if wall_ms > mono_ms.saturating_add(20_000) {
+                        on_resume(wall_ms.saturating_sub(mono_ms));
+                    }
+                    last_wall = now_wall;
+                    last_mono = now_mono;
+                }
+            });
+    }
 }
 
 #[cfg(windows)]
-pub use imp::{apply_dark_titlebar, SingleInstanceGuard};
+pub use imp::{apply_dark_titlebar, spawn_power_resume_watcher, wake_existing_instance, SingleInstanceGuard};
+
+#[cfg(not(windows))]
+pub fn wake_existing_instance() {}
+
+#[cfg(not(windows))]
+pub fn spawn_power_resume_watcher<F>(_on_resume: F)
+where
+    F: FnMut(u64) + Send + 'static,
+{
+}
 
 #[cfg(not(windows))]
 pub struct SingleInstanceGuard;

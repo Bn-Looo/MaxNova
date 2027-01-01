@@ -132,3 +132,65 @@ fn extract_images_and_status_json() {
         assert!(info.proj_dim.is_some());
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn mp4_decoded_frame_rgb_ground_truth_fwd_rev_dist() {
+    use maxnova_vision::media_decode::extract_video_keyframes;
+
+    fn classify_center_rgb(w: u32, h: u32, rgb: &[u8]) -> &'static str {
+        let cx = (w / 2) as usize;
+        let cy = (h / 2) as usize;
+        let idx = (cy * (w as usize) + cx) * 3;
+        let (r, g, b) = (rgb[idx] as i32, rgb[idx + 1] as i32, rgb[idx + 2] as i32);
+        if r > 170 && g > 170 && b < 90 {
+            "yellow"
+        } else if r > 110 && b > 140 && g < 100 {
+            "purple"
+        } else if r > 160 && g < 90 && b < 90 {
+            "red"
+        } else if g > 150 && r < 90 && b < 100 {
+            "green"
+        } else if b > 160 && r < 90 && g < 120 {
+            "blue"
+        } else {
+            "other"
+        }
+    }
+
+    let cases: [(&str, usize, &[&str]); 3] = [
+        (
+            r"C:\AI-work\MaxNova-v62-product-candidate\evidence\live-gpu-mn-r4-multimodal\fixture_video_3frames.mp4",
+            3,
+            &["red", "blue", "green"],
+        ),
+        (
+            r"C:\AI-work\MaxNova-v62-product-candidate\evidence\live-gpu-mn-r4-multimodal\fixture_video_rev_3frames.mp4",
+            3,
+            &["green", "blue", "red"],
+        ),
+        (
+            r"C:\AI-work\MaxNova-v62-product-candidate\evidence\live-gpu-mn-r4-multimodal\fixture_video_dist_2frames.mp4",
+            2,
+            &["yellow", "purple"],
+        ),
+    ];
+
+    for (p, n, expected) in cases {
+        if !Path::new(p).is_file() {
+            continue;
+        }
+        let dec = extract_video_keyframes(p, n).expect("decode H.264 MP4 keyframes");
+        assert_eq!(dec.frames.len(), expected.len(), "frame count mismatch for {p}");
+        let got: Vec<&str> = dec
+            .frames
+            .iter()
+            .map(|f| classify_center_rgb(f.width, f.height, &f.rgb24))
+            .collect();
+        assert_eq!(
+            got.as_slice(),
+            expected,
+            "decoded RGB frame sequence mismatch for {p}: got={got:?} expected={expected:?}"
+        );
+    }
+}

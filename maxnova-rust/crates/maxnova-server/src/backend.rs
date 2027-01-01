@@ -125,6 +125,9 @@ pub enum GenerateEvent {
         token_id: Option<u32>,
         text: String,
     },
+    /// Only emitted after real native JGEN raw UTF-8 terminal receipt.
+    NativeJson { text:String },
+    NativeJsonChunk { text:String,tokens_seen:u64 },
     ToolCall {
         id: String,
         name: String,
@@ -143,12 +146,15 @@ pub enum GenerateEvent {
 pub struct GenerateRequest {
     pub request_id: String,
     pub protocol: String,
+    pub generation: Option<u64>,
+    pub priority: i8,
     pub model: Option<String>,
     pub messages: Vec<Value>,
     pub prompt_token_ids: Option<Vec<u32>>,
     pub tools: Option<Vec<Value>>,
     pub tool_choice: Option<Value>,
     pub response_format: Option<Value>,
+    pub native_json: Option<crate::gateway_contract::NativeRequest>,
     pub max_tokens: usize,
     pub stream: bool,
     pub ignore_eos: bool,
@@ -159,7 +165,17 @@ pub struct GenerateRequest {
     pub session_key: String,
     pub image_urls: Vec<String>,
     pub video_urls: Vec<String>,
+    pub prediction: Option<crate::structured_output::PredictionSpec>,
     pub raw_body: Value,
+}
+
+/// Pins an admitted model identity until HTTP/SSE completion. Core also checks the
+/// epoch on dispatch, so desktop controls cannot cause stale-tokenizer execution.
+pub struct RouteLease {
+    pub model: String,
+    pub generation: Option<u64>,
+    pub(crate) _guard: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+    pub(crate) _permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 /// Active generation event stream returned by `CoreBackend::generate`.
@@ -203,14 +219,23 @@ pub trait CoreBackend: Send + Sync + 'static {
     fn model_name(&self) -> String;
     fn is_loading(&self) -> bool;
     fn is_alive(&self) -> bool;
+    fn record_client_handshake(&self) {}
+    fn control_plane_only(&self)->bool {false}
+    /// Separate local-only raw-token continuous LAB. Ordinary backend mocks
+    /// and LAN never gain this authority by implementing ordinary inference.
+    fn private_continuous(&self)->Option<&dyn crate::continuous_routes::PrivateContinuousBackend>{None}
 
     // ── GET Control / Status / Telemetry / Logs / History ─────────────────
     fn get_ping(&self) -> Value;
     fn get_health(&self) -> (u16, Value);
     fn get_v1_models(&self) -> Value;
     fn get_models(&self) -> Value;
+    fn rescan_models(&self) -> Value {
+        self.get_models()
+    }
     fn get_telemetry(&self) -> Value;
     fn get_profiles(&self) -> Value;
+    fn operation_status(&self,_id:&str) -> Result<Value,BackendError> { Err(BackendError::not_found("unknown operation")) }
     fn get_config(&self) -> Value;
     fn get_agent_status(&self) -> Value;
     fn get_queue_status(&self) -> Value;
@@ -235,7 +260,10 @@ pub trait CoreBackend: Send + Sync + 'static {
     fn load_model(&self, body: Value) -> BoxFuture<'_, Result<Value, BackendError>>;
     fn clear_kv_cache(&self, scope: &str) -> Result<Value, BackendError>;
     fn evict_kv_cache(&self, quota_mib: Option<i64>) -> Result<Value, BackendError>;
+    fn clear_kv_cache_for(&self,_scope:&str,_expected:&str)->Result<Value,BackendError>{Err(BackendError::bad_request("backend does not support profile-bound cache clear"))}
+    fn evict_kv_cache_for(&self,_quota_mib:Option<i64>,_expected:&str)->Result<Value,BackendError>{Err(BackendError::bad_request("backend does not support profile-bound cache eviction"))}
     fn expand_kv_cache(&self, mib: Option<i64>) -> Result<Value, BackendError>;
+    fn expand_kv_cache_for(&self,_mib:i64,_expected:&str)->Result<Value,BackendError>{Err(BackendError::bad_request("backend does not support profile-bound cache expansion"))}
 
     // ── Optional hooks for telemetry/history recording after inference ────
     fn record_timings(&self, _timings: &Value, _mode: &str, _model: &str, _sampling: &Value) {}
@@ -245,6 +273,109 @@ pub trait CoreBackend: Send + Sync + 'static {
     }
 
     // ── Token Counting & Generation ───────────────────────────────────────
+    fn prepare_route(&self, requested: Option<String>) -> BoxFuture<'_, Result<RouteLease,BackendError>> {
+        Box::pin(async move {
+            let model=self.model_name();
+            if requested.as_deref().is_some_and(|v|v!="MaxNova" && v!=model) {return Err(BackendError::not_found("unknown model"));}
+            if !self.is_alive() || self.is_loading() {return Err(BackendError::unavailable("engine not ready"));}
+            Ok(RouteLease{model,generation:None,_guard:None,_permit:None})
+        })
+    }
+    fn prepare_count_route(&self,requested:Option<String>)->BoxFuture<'_,Result<RouteLease,BackendError>>{self.prepare_route(requested)}
+    fn native_grammar_supported(&self,_generation:Option<u64>)->bool{false}
+    fn native_grammar_streaming_supported(&self,_generation:Option<u64>)->bool{false}
+    fn prepare_route_with_constraint(&self,requested:Option<String>,native:bool)->BoxFuture<'_,Result<RouteLease,BackendError>> {
+        Box::pin(async move {if native&&!self.native_grammar_supported(None){return Err(BackendError::new(422,"native token-constrained grammar is not confirmed on the current worker"));}let route=self.prepare_route(requested).await?;if native&&!self.native_grammar_supported(route.generation){return Err(BackendError::new(422,"native JGEN route not confirmed"));}Ok(route)})
+    }
+    fn generation_matches(&self,expected:Option<u64>)->bool {expected.is_none()}
     fn count_tokens(&self, oai_req: &Value, enable_thinking: bool) -> Result<usize, BackendError>;
     fn generate(&self, req: GenerateRequest) -> BoxFuture<'_, Result<GenerateHandle, BackendError>>;
+
+    // ── v6.1 Management hooks (default-implemented so mocks keep compiling) ─
+    fn v61_set_device_mode(&self, _device_mode: Option<&str>, _smart_hw_switch: Option<bool>) -> Result<Value, BackendError> {
+        Err(BackendError::new(501, "v61_set_device_mode not implemented"))
+    }
+    fn v61_quick_switch_ctx(&self, _expected_profile_id: &str, _ctx_tokens: u32) -> Result<Value, BackendError> {
+        Err(BackendError::new(501, "v61_quick_switch_ctx not implemented"))
+    }
+    fn v61_status(&self) -> Option<Value> { None }
+    fn v61_telemetry(&self) -> Option<Value> { None }
+    fn v61_import_model(&self, _path: &std::path::Path) -> Result<Value, BackendError> {
+        Err(BackendError::new(501, "v61_import_model not implemented"))
+    }
+    fn v62_bind_model_sidecar(
+        &self,
+        _model: &std::path::Path,
+        _mmproj: Option<&std::path::Path>,
+        _dflash2: Option<&std::path::Path>,
+    ) -> Result<Value, BackendError> {
+        Err(BackendError::new(501, "v62_bind_model_sidecar not implemented"))
+    }
+    fn v61_verify_model_integrity(&self, _model_id: &str) -> Result<Value, BackendError> {
+        Err(BackendError::new(501, "v61_verify_model_integrity not implemented"))
+    }
+    fn v61_model_dirs_get(&self) -> Option<Value> { None }
+    fn v61_model_dirs_update(&self, _action: &str, _path: &str) -> Result<Value, BackendError> {
+        Err(BackendError::new(501, "v61_model_dirs_update not implemented"))
+    }
+    fn v61_download_list(&self) -> Option<Value> { None }
+    fn v61_download_start(&self, _source: &str, _repo_id: &str, _filename: Option<&str>) -> Result<Value, BackendError> {
+        Err(BackendError::new(501, "v61_download_start not implemented"))
+    }
+    fn v61_download_start_json(&self, val: &Value) -> Result<Value, BackendError> {
+        let source = val.get("source").and_then(Value::as_str).unwrap_or("");
+        let repo_id = val.get("repo_id").and_then(Value::as_str).unwrap_or("");
+        let filename = val.get("filename").and_then(Value::as_str);
+        self.v61_download_start(source, repo_id, filename)
+    }
+    fn v61_download_pause(&self, _download_id: &str) -> Result<Value, BackendError> {
+        Err(BackendError::new(501, "v61_download_pause not implemented"))
+    }
+    fn v61_download_resume(&self, _download_id: &str) -> Result<Value, BackendError> {
+        Err(BackendError::new(501, "v61_download_resume not implemented"))
+    }
+    fn v61_download_cancel(&self, _download_id: &str) -> Result<Value, BackendError> {
+        Err(BackendError::new(501, "v61_download_cancel not implemented"))
+    }
+    fn v61_tuning_schema(&self) -> Option<Value> { None }
+    fn v61_tuning_state(&self) -> Option<Value> { None }
+    fn v61_tuning_validate(&self, _req: &Value) -> Option<Value> { None }
+    fn v61_tuning_apply(&self, _patch: &Value) -> Result<Value, BackendError> {
+        Err(BackendError::new(501, "v61_tuning_apply not implemented"))
+    }
+    fn v61_tuning_export(&self) -> Option<Value> { None }
+    fn v61_tuning_import(&self, _payload: &Value) -> Result<Value, BackendError> {
+        Err(BackendError::new(501, "v61_tuning_import not implemented"))
+    }
+    fn v61_agent_status(&self) -> Option<Value> { None }
+    fn v61_agent_connect(&self, _client: &str) -> Option<Value> { None }
+    fn v61_agent_disconnect(&self, _client: &str) -> Option<Value> { None }
+    fn v61_agent_readback(&self, _client: &str) -> Option<Value> { None }
+    fn v61_agent_restore(&self, _client: &str, _backup: Option<&str>) -> Option<Value> { None }
+    fn v61_agent_test(&self, _client: &str) -> Option<Value> { None }
+    fn v61_bench_history(&self) -> Option<Value> { None }
+    fn v61_bench_start(&self, _req: &Value) -> Result<Value, BackendError> {
+        Err(BackendError::new(501, "v61_bench_start not implemented"))
+    }
+    fn v61_bench_cancel(&self, _run_id: &str) -> Option<Value> { None }
+    fn v61_bench_delete(&self, _run_id: &str) -> Result<Value, BackendError> {
+        Err(BackendError::new(404, "benchmark run not found"))
+    }
+    fn v61_bench_export(&self) -> Option<Value> { None }
+    fn v61_logs_query(&self, _source: Option<&str>, _search: Option<&str>, _limit: usize) -> Option<Value> { None }
+    fn v61_logs_export(&self) -> Option<Value> { None }
+    fn v61_logs_rotate(&self) -> Option<Value> { None }
+    fn v61_settings_get(&self) -> Option<Value> { None }
+    fn v61_settings_set(&self, _patch: &Value) -> Result<Value, BackendError> {
+        Err(BackendError::new(501, "v61_settings_set not implemented"))
+    }
+    fn v61_system_env_check(&self) -> Option<Value> { None }
+    fn v61_system_version(&self) -> Option<Value> { None }
+    fn v61_system_backup_create(&self) -> Result<Value, BackendError> {
+        Err(BackendError::new(501, "v61_system_backup_create not implemented"))
+    }
+    fn v61_system_backup_list(&self) -> Option<Value> { None }
+    fn v61_system_backup_restore(&self, _name: &str) -> Result<Value, BackendError> {
+        Err(BackendError::new(501, "v61_system_backup_restore not implemented"))
+    }
 }

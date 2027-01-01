@@ -102,10 +102,10 @@ pub fn make_timings(
         "mode": mode,
         "streaming": stream,
         "delivery_mode": if stream { "sse_stream" } else { "buffered_full" },
-        "tokenize_ms": 0.0,
+        "tokenize_ms": Value::Null,
         "ttft_model_ms": ttft_model_ms.map(round2),
         "ttft_visible_ms": ttft_visible_ms.map(round2),
-        "first_32_ms": round2(first_32_ms.unwrap_or(total_ms)),
+        "first_32_ms": first_32_ms.map(round2),
         "max_itl_ms": round2(max_itl_ms),
         "total_ms": round2(total_ms),
         "prefill_ms": round2(pf_ms),
@@ -205,7 +205,7 @@ pub fn resolve_request_max_tokens(body: &Value, ctx_ceiling: usize) -> Result<us
             } else if let Some(u) = v.as_u64() {
                 u.min(i64::MAX as u64) as i64
             } else if let Some(f) = v.as_f64() {
-                f as i64
+                if f.fract()!=0.0 {return Err("max_tokens must be an integer".to_owned())} else {f as i64}
             } else if let Some(s) = v.as_str() {
                 s.trim()
                     .parse::<i64>()
@@ -218,7 +218,9 @@ pub fn resolve_request_max_tokens(body: &Value, ctx_ceiling: usize) -> Result<us
     if val < 1 {
         return Err("max_tokens must be >= 1".to_string());
     }
-    let cap = ctx_ceiling.clamp(131_072, CTX_1M);
+    let cap=ctx_ceiling.min(CTX_1M);
+    if cap<1{return Err("loaded context capacity unavailable".into());}
+    if raw.is_some() && val as usize>cap{return Err(format!("requested output exceeds loaded context {cap}"));}
     Ok((val as usize).min(cap))
 }
 
@@ -334,26 +336,10 @@ pub fn parse_sampling_params(body: &Value, active_mode: &str) -> Result<Value, S
         }
         s.insert("seed".to_string(), json!(sv));
     }
-    if let Some(mtp_v) = body.get("mtp").filter(|v| !v.is_null()) {
-        if let Some(b) = mtp_v.as_bool() {
-            s.insert("mtp".to_string(), json!(if b { 2 } else { 0 }));
-        } else if let Some(i) = mtp_v.as_i64() {
-            if !(-1..=4).contains(&i) {
-                return Err("mtp must be in [-1, 4]".to_string());
-            }
-            s.insert("mtp".to_string(), json!(i));
-        } else if let Some(st) = mtp_v.as_str() {
-            if !st.trim().is_empty() {
-                let i = st
-                    .trim()
-                    .parse::<i64>()
-                    .map_err(|_| "mtp must be in [-1, 4]".to_string())?;
-                if !(-1..=4).contains(&i) {
-                    return Err("mtp must be in [-1, 4]".to_string());
-                }
-                s.insert("mtp".to_string(), json!(i));
-            }
-        }
+    if let Some(v)=body.get("mtp").filter(|v|!v.is_null()) {
+        // No native per-request gamma control is wired through GenRequest;
+        // only explicit auto is equivalent to the configured worker policy.
+        if v.as_i64()!=Some(-1)&&v.as_str()!=Some("-1")&&v.as_str()!=Some(""){return Err("per-request mtp is not implemented by this worker; omit it or select auto (-1)".into());}
     }
     if let Some(sf_v) = body.get("script_filter").filter(|v| !v.is_null()) {
         let sf = sf_v.as_str().unwrap_or("").trim().to_ascii_lowercase();
@@ -365,23 +351,14 @@ pub fn parse_sampling_params(body: &Value, active_mode: &str) -> Result<Value, S
         }
         s.insert("script_filter".to_string(), json!(sf));
     }
-    if let Some(rd_v) = body.get("relaxed_drafting").filter(|v| !v.is_null()) {
-        let normalized = if let Some(b) = rd_v.as_bool() {
-            json!(b)
-        } else if let Some(f) = rd_v.as_f64() {
-            if !f.is_finite() || !(0.0..=1.0).contains(&f) {
-                return Err("relaxed_drafting must be bool or float in [0.0, 1.0]".to_string());
-            }
-            if f == 0.0 { json!(false) } else { json!(f) }
-        } else {
-            return Err("relaxed_drafting must be bool or float in [0.0, 1.0]".to_string());
-        };
-        if normalized != json!(false) && active_mode != "egpu" {
-            return Err("当前 GGUF 后端固定严格无损草稿，不支持宽松草稿加速 (relaxed_drafting)".to_string());
-        }
-        s.insert("relaxed_drafting".to_string(), normalized);
+    if let Some(v)=body.get("relaxed_drafting").filter(|v|!v.is_null()) {
+        let f=if let Some(b)=v.as_bool(){if b{0.5}else{0.0}}else{v.as_f64().ok_or("relaxed_drafting must be bool or float in [0,1]")?};
+        if !f.is_finite()||!(0.0..=1.0).contains(&f){return Err("relaxed_drafting must be bool or float in [0,1]".into());}
+        if f>0.0&&active_mode!="egpu"{return Err("当前 GGUF 后端固定严格无损草稿，不支持宽松草稿加速 (relaxed_drafting)".into());}
+        s.insert("relaxed_drafting".to_string(),json!(f));
     }
 
+    if active_mode=="dual_gguf" && (s.get("temperature").and_then(Value::as_f64).is_some_and(|v|v!=0.)||s.get("repetition_penalty").and_then(Value::as_f64).is_some_and(|v|v!=1.)||["presence_penalty","frequency_penalty","relaxed_drafting"].iter().any(|k|s.get(*k).and_then(Value::as_f64).is_some_and(|v|v!=0.))){return Err("strict OV59 dual worker only accepts exact greedy without penalties".into());}
     Ok(Value::Object(s))
 }
 
@@ -483,6 +460,7 @@ pub fn split_think_content(text: &str) -> (String, String) {
 pub struct ThinkStreamSplitter {
     buf: String,
     in_think: bool,
+    skip_redundant_open: bool,
 }
 
 impl ThinkStreamSplitter {
@@ -491,6 +469,13 @@ impl ThinkStreamSplitter {
 
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Enter `<think>` mode immediately (when the prompt already ended with `<think>`),
+    /// stripping a single redundant leading `<think>` if the model emits one anyway.
+    pub fn open_think(&mut self) {
+        self.in_think = true;
+        self.skip_redundant_open = true;
     }
 
     fn partial_suffix_len(s: &str, tag: &str) -> usize {
@@ -508,6 +493,20 @@ impl ThinkStreamSplitter {
             return Vec::new();
         }
         self.buf.push_str(text);
+        if self.skip_redundant_open {
+            let trimmed = self.buf.trim_start();
+            if trimmed.is_empty() {
+                return Vec::new();
+            }
+            if Self::OPEN.starts_with(trimmed) && trimmed.len() < Self::OPEN.len() {
+                // Wait for more bytes to see if this is a redundant leading `<think>`.
+                return Vec::new();
+            }
+            if let Some(rest) = trimmed.strip_prefix(Self::OPEN) {
+                self.buf = rest.to_string();
+            }
+            self.skip_redundant_open = false;
+        }
         let mut events = Vec::new();
         while !self.buf.is_empty() {
             if self.in_think {
@@ -557,174 +556,15 @@ impl ThinkStreamSplitter {
     }
 }
 
-fn normalize_tool_call_obj(obj: &Value) -> Option<Value> {
-    let map = obj.as_object()?;
-    let (name, args_val, id_opt) = if let Some(fn_obj) = map.get("function").and_then(Value::as_object) {
-        (
-            fn_obj.get("name").and_then(Value::as_str)?,
-            fn_obj.get("arguments").cloned().unwrap_or_else(|| json!({})),
-            map.get("id").and_then(Value::as_str),
-        )
-    } else {
-        (
-            map.get("name").and_then(Value::as_str)?,
-            map.get("arguments").cloned().unwrap_or_else(|| json!({})),
-            map.get("id").and_then(Value::as_str),
-        )
-    };
-    if name.trim().is_empty() {
-        return None;
+/// Compatibility lexical parser only. Valid standalone terminal control
+/// blocks are returned as candidate calls; declarations/choice/authorization
+/// must still be checked by ToolContract before any external action. Never
+/// turn fenced/unclosed/inline examples into calls, even in this old helper.
+pub fn extract_tool_calls(text:&str)->(String,Vec<Value>){
+    match crate::gateway_contract::strict_prompt_extract(text){
+        Ok((visible,raw))=>(visible,raw.into_iter().map(|c|json!({"id":format!("call_{}",short_hex(10)),"type":"function","function":c["function"].clone()})).collect()),
+        Err(_)=>(text.trim().into(),Vec::new()),
     }
-    let args_str = match args_val {
-        Value::String(s) => s,
-        other => serde_json::to_string(&other).unwrap_or_else(|_| "{}".to_string()),
-    };
-    let id = id_opt
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| format!("call_{}", short_hex(10)));
-    Some(json!({
-        "id": id,
-        "type": "function",
-        "function": {
-            "name": name.trim(),
-            "arguments": args_str,
-        }
-    }))
-}
-
-fn parse_xml_tool_call(raw: &str) -> Option<Value> {
-    let fn_start = raw.find("<function=")?;
-    let rest = &raw[fn_start + "<function=".len()..];
-    let gt = rest.find('>')?;
-    let name = rest[..gt].trim().trim_matches('"').trim_matches('\'');
-    if name.is_empty() {
-        return None;
-    }
-    let body = &rest[gt + 1..];
-    let body = body.split("</function>").next().unwrap_or(body);
-    let mut args = Map::new();
-    let mut pos = 0usize;
-    while let Some(p_rel) = body[pos..].find("<parameter=") {
-        let p_rest = &body[pos + p_rel + "<parameter=".len()..];
-        let Some(p_gt) = p_rest.find('>') else {
-            break;
-        };
-        let p_name = p_rest[..p_gt].trim().trim_matches('"').trim_matches('\'');
-        let val_start = pos + p_rel + "<parameter=".len() + p_gt + 1;
-        let Some(end_rel) = body[val_start..].find("</parameter>") else {
-            break;
-        };
-        let p_val_raw = body[val_start..val_start + end_rel].trim();
-        let p_val = serde_json::from_str::<Value>(p_val_raw)
-            .unwrap_or_else(|_| Value::String(p_val_raw.to_string()));
-        if !p_name.is_empty() {
-            args.insert(p_name.to_string(), p_val);
-        }
-        pos = val_start + end_rel + "</parameter>".len();
-    }
-    Some(json!({
-        "id": format!("call_{}", short_hex(10)),
-        "type": "function",
-        "function": {
-            "name": name,
-            "arguments": serde_json::to_string(&Value::Object(args)).unwrap_or_else(|_| "{}".to_string()),
-        }
-    }))
-}
-
-fn parse_single_tool_call_inner(raw: &str) -> Option<Value> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed.contains("<function=") {
-        if let Some(tc) = parse_xml_tool_call(trimmed) {
-            return Some(tc);
-        }
-    }
-    if let Ok(obj) = serde_json::from_str::<Value>(trimmed) {
-        if let Some(tc) = normalize_tool_call_obj(&obj) {
-            return Some(tc);
-        }
-    }
-    parse_xml_tool_call(trimmed)
-}
-
-/// Extract `<tool_call>...</tool_call>` (JSON or Qwen XML `<function=...>`) or fenced JSON tool calls.
-pub fn extract_tool_calls(text: &str) -> (String, Vec<Value>) {
-    if text.is_empty() {
-        return (String::new(), Vec::new());
-    }
-    let open = "<tool_call>";
-    let close = "</tool_call>";
-    let mut calls = Vec::new();
-    let mut cleaned = String::with_capacity(text.len());
-    let mut pos = 0usize;
-
-    while let Some(o_rel) = text[pos..].find(open) {
-        let o_idx = pos + o_rel;
-        cleaned.push_str(&text[pos..o_idx]);
-        let inner_start = o_idx + open.len();
-        if let Some(c_rel) = text[inner_start..].find(close) {
-            let inner = &text[inner_start..inner_start + c_rel];
-            if let Some(tc) = parse_single_tool_call_inner(inner) {
-                calls.push(tc);
-            } else {
-                cleaned.push_str(&text[o_idx..inner_start + c_rel + close.len()]);
-            }
-            pos = inner_start + c_rel + close.len();
-        } else {
-            // Unclosed <tool_call>
-            let inner = &text[inner_start..];
-            if calls.is_empty() {
-                if let Some(tc) = parse_single_tool_call_inner(inner) {
-                    calls.push(tc);
-                    pos = text.len();
-                    break;
-                }
-            }
-            cleaned.push_str(&text[o_idx..]);
-            pos = text.len();
-            break;
-        }
-    }
-    if pos < text.len() {
-        cleaned.push_str(&text[pos..]);
-    }
-
-    // Fallback: fenced JSON block containing {"name": ..., "arguments": ...}
-    if calls.is_empty() && cleaned.contains("```") {
-        let src = cleaned.clone();
-        let mut out = String::with_capacity(src.len());
-        let mut p = 0usize;
-        while let Some(f_start_rel) = src[p..].find("```json") {
-            let f_start = p + f_start_rel;
-            let body_start = f_start + "```json".len();
-            let Some(f_end_rel) = src[body_start..].find("```") else {
-                break;
-            };
-            let raw = src[body_start..body_start + f_end_rel].trim();
-            if let Ok(obj) = serde_json::from_str::<Value>(raw) {
-                if obj.get("name").is_some() && obj.get("arguments").is_some() {
-                    if let Some(tc) = normalize_tool_call_obj(&obj) {
-                        out.push_str(&src[p..f_start]);
-                        calls.push(tc);
-                        p = body_start + f_end_rel + 3;
-                        continue;
-                    }
-                }
-            }
-            out.push_str(&src[p..body_start + f_end_rel + 3]);
-            p = body_start + f_end_rel + 3;
-        }
-        if !calls.is_empty() {
-            out.push_str(&src[p..]);
-            cleaned = out;
-        }
-    }
-
-    (cleaned.trim().to_string(), calls)
 }
 
 /// Strip optional `<think>...</think>` and markdown code fences to normalize JSON content.
@@ -816,11 +656,9 @@ pub fn anthropic_to_openai_request(body: &Value, default_model: &str) -> Result<
                                         .and_then(Value::as_str)
                                         .filter(|s| !s.is_empty())
                                         .map(ToString::to_string)
-                                        .unwrap_or_else(|| format!("call_{}", short_hex(10)));
-                                    let args = serde_json::to_string(
-                                        blk.get("input").unwrap_or(&json!({})),
-                                    )
-                                    .unwrap_or_else(|_| "{}".to_string());
+                                        .ok_or("historical tool_use requires exact id")?;
+                                    let input=blk.get("input").filter(|v|v.is_object()).ok_or("historical tool_use input must be object")?;
+                                    let args=serde_json::to_string(input).map_err(|e|e.to_string())?;
                                     tcs.push(json!({
                                         "id": id,
                                         "type": "function",
@@ -929,10 +767,11 @@ pub fn anthropic_to_openai_request(body: &Value, default_model: &str) -> Result<
         json!(obj.get("model").and_then(Value::as_str).unwrap_or(default_model)),
     );
     out.insert("messages".to_string(), Value::Array(oai_msgs));
-    out.insert(
-        "max_tokens".to_string(),
-        json!(obj.get("max_tokens").and_then(Value::as_u64).unwrap_or(4096)),
-    );
+    if let Some(mt) = obj.get("max_tokens").filter(|v| !v.is_null()) {
+        out.insert("max_tokens".to_string(), mt.clone());
+    } else {
+        out.insert("max_tokens".to_string(), json!(4096));
+    }
     out.insert(
         "stream".to_string(),
         json!(obj.get("stream").and_then(Value::as_bool).unwrap_or(false)),
@@ -946,6 +785,8 @@ pub fn anthropic_to_openai_request(body: &Value, default_model: &str) -> Result<
         "enable_thinking",
         "reasoning_effort",
         "thinking_max_codeblocks",
+        "prediction",
+        "strict_exact",
     ] {
         if let Some(v) = obj.get(k).filter(|v| !v.is_null()) {
             out.insert(k.to_string(), v.clone());
@@ -954,25 +795,21 @@ pub fn anthropic_to_openai_request(body: &Value, default_model: &str) -> Result<
     if let Some(stops) = obj.get("stop_sequences").filter(|v| !v.is_null()) {
         out.insert("stop".to_string(), stops.clone());
     }
-    if let Some(tools) = obj.get("tools").and_then(Value::as_array) {
-        let mut oai_tools = Vec::new();
-        for t in tools {
-            if let Some(name) = t.get("name").and_then(Value::as_str) {
-                if !name.is_empty() {
-                    oai_tools.push(json!({
-                        "type": "function",
-                        "function": {
-                            "name": name,
-                            "description": t.get("description").and_then(Value::as_str).unwrap_or(""),
-                            "parameters": t.get("input_schema").cloned().unwrap_or_else(|| json!({"type": "object", "properties": {}})),
-                        }
-                    }));
-                }
-            }
-        }
-        if !oai_tools.is_empty() {
-            out.insert("tools".to_string(), Value::Array(oai_tools));
-        }
+    if let Some(tools)=obj.get("tools").filter(|v|!v.is_null()){
+        let list=tools.as_array().ok_or("Anthropic tools must be an array")?;
+        let mut converted=Vec::new();for t in list{
+            let name=t.get("name").and_then(Value::as_str).filter(|s|!s.is_empty()).ok_or("only named client function tools supported")?;
+            if t.get("type").is_some_and(|s|s!="custom"){return Err("server/builtin tools unsupported".into())}
+            let schema=t.get("input_schema").filter(|x|x.is_object()).ok_or("tool input_schema required")?;
+            let mut f=json!({"name":name,"description":t.get("description").and_then(Value::as_str).unwrap_or(""),"parameters":schema});
+            if let Some(strict)=t.get("strict").filter(|v|!v.is_null()){f["strict"]=strict.clone();}
+            converted.push(json!({"type":"function","function":f}));
+        }out.insert("tools".into(),Value::Array(converted));
+    }
+    if let Some(tc)=obj.get("tool_choice").filter(|v|!v.is_null()){
+        let normalized=match tc["type"].as_str(){Some("auto")=>json!("auto"),Some("any")=>json!("required"),Some("none")=>json!("none"),Some("tool")=>json!({"type":"function","function":{"name":tc["name"].as_str().ok_or("tool_choice.name missing")?}}),_=>return Err("unsupported Anthropic tool_choice".into())};
+        out.insert("tool_choice".into(),normalized);
+        if let Some(disabled)=tc.get("disable_parallel_tool_use"){out.insert("parallel_tool_calls".into(),json!(!disabled.as_bool().ok_or("disable_parallel_tool_use must be boolean")?));}
     }
     Ok(Value::Object(out))
 }
@@ -1054,7 +891,7 @@ pub fn openai_to_anthropic_response(oai_resp: &Value, req_model: &str) -> Value 
         "stop_reason": stop_reason,
         "stop_sequence": Value::Null,
         "usage": {
-            "input_tokens": usage.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0),
+            "input_tokens": usage.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0).saturating_sub(reused_n as u64),
             "output_tokens": usage.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0),
             "cache_creation_input_tokens": 0,
             "cache_read_input_tokens": reused_n,
@@ -1068,6 +905,7 @@ pub fn responses_to_openai_request(body: &Value, default_model: &str) -> Result<
     let obj = body
         .as_object()
         .ok_or_else(|| "invalid JSON body".to_string())?;
+    if obj.get("previous_response_id").is_some_and(|v|!v.is_null())||obj.get("conversation").is_some_and(|v|!v.is_null()){return Err("stateful previous_response_id/conversation unsupported; supply full explicit message/tool history".into());}
     let mut oai_msgs: Vec<Value> = Vec::new();
     if let Some(inst) = obj.get("instructions").and_then(Value::as_str) {
         if !inst.is_empty() {
@@ -1083,6 +921,22 @@ pub fn responses_to_openai_request(body: &Value, default_model: &str) -> Result<
                 if let Some(s) = item.as_str() {
                     oai_msgs.push(json!({ "role": "user", "content": s }));
                 } else if let Some(io) = item.as_object() {
+                    match io.get("type").and_then(Value::as_str){
+                        Some("function_call")=>{
+                            let id=io.get("call_id").and_then(Value::as_str).ok_or("function_call.call_id required")?;
+                            let name=io.get("name").and_then(Value::as_str).ok_or("function_call.name required")?;
+                            let args=io.get("arguments").and_then(Value::as_str).ok_or("function_call.arguments must be JSON string")?;
+                            let call=json!({"id":id,"type":"function","function":{"name":name,"arguments":args}});
+                            if let Some(arr)=oai_msgs.last_mut().filter(|v|v["role"]=="assistant"&&v["content"].is_null()).and_then(|v|v["tool_calls"].as_array_mut()){arr.push(call);}else{oai_msgs.push(json!({"role":"assistant","content":null,"tool_calls":[call]}));}
+                            continue;
+                        }
+                        Some("function_call_output")=>{
+                            let id=io.get("call_id").and_then(Value::as_str).ok_or("function_call_output.call_id required")?;
+                            let output=io.get("output").and_then(Value::as_str).ok_or("function_call_output.output must be a text string")?;
+                            oai_msgs.push(json!({"role":"tool","tool_call_id":id,"content":output}));continue;
+                        }
+                        None|Some("message")=>{}, _=>return Err("unsupported Responses input item type".into())
+                    }
                     let role = io.get("role").and_then(Value::as_str).unwrap_or("user");
                     if let Some(parts) = io.get("content").and_then(Value::as_array) {
                         let mut out_parts = Vec::new();
@@ -1168,10 +1022,17 @@ pub fn responses_to_openai_request(body: &Value, default_model: &str) -> Result<
         "enable_thinking",
         "reasoning_effort",
         "thinking_max_codeblocks",
+        "prediction",
+        "strict_exact",
     ] {
         if let Some(v) = obj.get(k).filter(|v| !v.is_null()) {
             out.insert(k.to_string(), v.clone());
         }
+    }
+    if let Some(tools)=obj.get("tools").filter(|v|!v.is_null()){
+        let list=tools.as_array().ok_or("Responses tools must be an array")?;let mut converted=Vec::new();
+        for t in list{if t["type"]!="function"{return Err("only client function tools supported".into());}if t.get("function").is_some(){converted.push(t.clone());}else{let mut f=t.as_object().cloned().ok_or("invalid function tool")?;f.remove("type");converted.push(json!({"type":"function","function":f}));}}
+        out.insert("tools".into(),Value::Array(converted));
     }
     if let Some(eff) = obj
         .get("reasoning")

@@ -58,6 +58,39 @@ fn synthetic_bpe_merges_and_special_tokens() {
 }
 
 #[test]
+fn native_stop_ids_use_loaded_vocab_not_another_family() {
+    let make=|tokens:Vec<&str>,eos_token_id|Tokenizer::from_vocab_data(VocabData{
+        tokens:tokens.into_iter().map(str::to_owned).collect(),eos_token_id,..Default::default()
+    });
+    let shifted=make(vec!["word","<|endoftext|>","other","<|im_end|>"],Some(3));
+    assert_eq!(shifted.verified_qwen_stop_ids().unwrap(),vec![1,3]);
+    let explicit=make(vec!["word","<eos>"],Some(1));
+    assert_eq!(explicit.verified_qwen_stop_ids().unwrap(),vec![1]);
+    assert!(make(vec!["word","<|im_end|>"],Some(999)).verified_qwen_stop_ids().is_err());
+    assert!(make(vec!["word","<|im_end|>","<|im_end|>"],None).verified_qwen_stop_ids().is_err());
+    assert!(make(vec!["no verified endpoint"],None).verified_qwen_stop_ids().is_err());
+    // A vocab large enough to contain Qwen4's old constant cannot turn that
+    // unrelated word into an EOS merely because its index exists.
+    let big=Tokenizer::from_vocab_data(VocabData{
+        tokens:vec![String::from("word");248047],..Default::default()
+    });
+    assert!(big.verified_qwen_stop_ids().is_err());
+}
+
+#[test]
+fn verified_encode_refuses_empty_or_lossy_vocab_without_fake_ids(){
+    let empty=Tokenizer::from_vocab_data(VocabData::default());
+    assert!(empty.encode("anything").is_empty());assert!(empty.encode_greedy("anything").is_empty());
+    assert!(empty.decode_with_options(&[785,6722],false).is_empty());
+    assert!(empty.encode_verified("anything").is_err());
+    let t=Tokenizer::from_vocab_data(VocabData{tokens:vec!["a".into(),"b".into(),"ab".into()],
+        merges:vec!["a b".into()],..Default::default()});
+    assert_eq!(t.encode_verified("ab").unwrap(),vec![2]);
+    assert!(t.encode_verified("abz").is_err());
+    assert!(t.encode_greedy("z").is_empty());
+}
+
+#[test]
 fn streaming_utf8_decoder_handles_split_chinese_and_emoji() {
     // Manually split UTF-8 bytes of "你好🚀" into single-byte tokens
     let alpha = ByteAlphabet::new();
@@ -127,8 +160,8 @@ fn chat_template_tools_thinking_and_vision_placeholders() {
     assert!(rendered.contains("<tools>"));
     assert!(rendered.contains("You MUST call at least one function from <tools>."));
     assert!(rendered.contains("<|vision_start|><|image_pad|><|vision_end|>"));
-    assert!(rendered.contains("<tool_call>"));
-    assert!(rendered.contains("<tool_response>"));
+    assert!(rendered.contains("<tool_call>\n<function=get_weather>\n<parameter=city>\nBeijing\n</parameter>\n</function>\n</tool_call>"));
+    assert!(rendered.contains("<|im_start|>tool\n{\"temp\": 22}\n<|im_end|>\n"));
     assert!(rendered.ends_with("<|im_start|>assistant\n<think></think>"));
 
     // Vision pad in-place expansion preserves earlier turn positions

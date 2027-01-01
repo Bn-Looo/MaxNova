@@ -1,10 +1,12 @@
 <div align="center">
 
-# MaxNova v5.0
+# MaxNova v6.2.0
 
 **Rust + Tauri 2 + HIP + CUDA 原生混合高性能本地大模型推理引擎与桌面端**
 
-专为 **AMD Ryzen AI Max+ (Radeon 8060S / `gfx1151` 统一内存)** 深度优化，原生支持 **脱离显卡坞纯核显满速推理** 与 **外接 RTX 50 系列显卡坞异构双卡协算**。
+专为 **AMD Ryzen AI Max+ (Radeon 8060S / `gfx1151` 统一内存)** 深度优化，原生支持 **脱离显卡坞纯核显满速推理（含 1M 上下文）** 与 **外接 RTX 50 系列显卡坞异构双卡协算**。
+
+> **v6.2.0 更新亮点**：统一 `18198` API 端口与 7 页面原生商业桌面 UI；新增「纯核显极速 1M / 双卡协同极速 1M」两套极简最快 1M 预设；补齐原生 Windows Media Foundation 视频解码与 C++ SAPI 5.4 COM 语音理解、断点续传模型下载器、隔离事务式更新与回滚框架、八大客户端配置接入检测与备份还原（WorkBuddy / DSH / Alma / Claude Code 等）；实测纯核显 1M 三针检索 `3/3` 全中（`992,315` 词元预填 `2,154.74 tok/s`，52K 真实长文冷预填 `3,251.11 tok/s`）、RTX 5070 Ti + 8060S 双卡 `.basalt` 4K 预填较原版提速 `+43.8%–+48.3%` 且完整保留 MTP/DFlash2 投机解码加速；Dual-GGUF Wire3 12/12 全词表 `KL <= 4.30e-4` 达标。
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](./LICENSE)
 [![Rust](https://img.shields.io/badge/Core-Rust%20%2B%20Tauri%202%20%2B%20Axum-orange.svg)](#架构总览)

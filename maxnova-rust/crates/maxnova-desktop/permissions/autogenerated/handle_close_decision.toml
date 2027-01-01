@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-handle-close-decision"
+description = "Enables the handle_close_decision command without any pre-configured scope."
+commands.allow = ["handle_close_decision"]
+
+[[permission]]
+identifier = "deny-handle-close-decision"
+description = "Denies the handle_close_decision command without any pre-configured scope."
+commands.deny = ["handle_close_decision"]

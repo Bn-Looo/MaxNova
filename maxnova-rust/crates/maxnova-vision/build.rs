@@ -1,0 +1,19 @@
+fn main() {
+    println!("cargo:rerun-if-changed=native/mf_bridge.cpp");
+    #[cfg(windows)]
+    {
+        cc::Build::new()
+            .cpp(true)
+            .file("native/mf_bridge.cpp")
+            .flag_if_supported("/std:c++17")
+            .flag_if_supported("/EHsc")
+            .flag_if_supported("/utf-8")
+            .compile("maxnova_mf_bridge");
+        println!("cargo:rustc-link-lib=mfplat");
+        println!("cargo:rustc-link-lib=mfreadwrite");
+        println!("cargo:rustc-link-lib=mfuuid");
+        println!("cargo:rustc-link-lib=ole32");
+        println!("cargo:rustc-link-lib=oleaut32");
+        println!("cargo:rustc-link-lib=sapi");
+    }
+}
